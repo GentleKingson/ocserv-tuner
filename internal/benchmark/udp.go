@@ -65,6 +65,7 @@ func (s *Session) serveUDP() {
 	var peer netip.AddrPort
 	var challenge string
 	var last uint64
+	var next time.Time
 	for {
 		n, addr, e := s.udp.ReadFromUDPAddrPort(b)
 		if e != nil {
@@ -82,7 +83,7 @@ func (s *Session) serveUDP() {
 		}
 		switch b[40] {
 		case 1:
-			if peer.IsValid() {
+			if n != 72 || peer.IsValid() {
 				continue
 			}
 			peer = addr
@@ -90,17 +91,29 @@ func (s *Session) serveUDP() {
 			copy(b[41:67], challenge)
 			b[40] = 2
 		case 3:
-			if addr != peer || challenge == "" || string(b[41:67]) != challenge {
+			if n != 72 || addr != peer || challenge == "" || string(b[41:67]) != challenge {
 				continue
 			}
 			s.mu.Lock()
 			s.udpPeer = addr
+			challenge = ""
 			s.mu.Unlock()
 			b[40] = 4
 		case 5:
 			if !s.acceptUDP(addr, key) || s.budget.Take(uint64(n)*2) != uint64(n)*2 {
 				continue
 			}
+			if s.Profile.Rate > 0 {
+				delay, e := Estimate(uint64(n*2), s.Profile.Rate)
+				if e != nil {
+					return
+				}
+				if e = sleep(s.ctx, time.Until(next)); e != nil {
+					return
+				}
+				next = time.Now().Add(delay)
+			}
+			s.udpSent.Add(uint64(n))
 			b[40] = 6
 		default:
 			continue
@@ -175,38 +188,72 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 	if count == 0 {
 		return sample, fmt.Errorf("UDP budget too small")
 	}
-	start := time.Now()
-	for _, pct := range []uint64{10, 25, 50, 75, 90, 100} {
-		step := max(uint64(1), count/6)
+	elapsed := stopwatch()
+	base := s.seq.Load()
+	sentAt := make(map[uint64]time.Duration)
+	replies := make(map[uint64]bool)
+	buffer := make([]byte, size)
+	for index, pct := range []uint64{10, 25, 50, 75, 90, 100} {
 		delay, e := Estimate(cost, max(1, r.Rate*pct/100))
 		if e != nil {
 			return sample, e
 		}
-		for range step {
-			if sent >= count {
-				break
-			}
+		end := count * uint64(index+1) / 6
+		for sent < end {
 			if e = sleep(ctx, delay); e != nil {
 				return sample, e
 			}
 			if s.budget.Take(cost) != cost {
 				return sample, fmt.Errorf("budget exhausted")
 			}
-			sent++
-			d, e := exchange(make([]byte, size), 5)
-			if e == nil {
-				received = append(received, sent)
-				times = append(times, d)
-				sample.Bytes += uint64(size)
+			seq := s.seq.Add(1)
+			binary.BigEndian.PutUint64(buffer[32:], seq)
+			buffer[40] = 5
+			sign(s.key, buffer)
+			sentAt[seq] = elapsed()
+			if e = c.SetWriteDeadline(s.budget.until); e != nil {
+				return sample, e
 			}
+			if _, e = c.Write(buffer); e != nil {
+				return sample, e
+			}
+			sent++
 		}
-		if sent-uint64(len(received)) > sent/20 {
+		c.SetReadDeadline(minTime(time.Now().Add(500*time.Millisecond), s.budget.until))
+		for uint64(len(replies)) < sent {
+			n, e := c.Read(buffer)
+			if e != nil {
+				if timeout, ok := e.(net.Error); ok && timeout.Timeout() {
+					break
+				}
+				return sample, e
+			}
+			if n != size || buffer[40] != 6 || !validTag(s.key, buffer) {
+				continue
+			}
+			seq := binary.BigEndian.Uint64(buffer[32:])
+			when, ok := sentAt[seq]
+			if !ok {
+				continue
+			}
+			received = append(received, seq-base)
+			if replies[seq] {
+				continue
+			}
+			replies[seq] = true
+			times = append(times, elapsed()-when)
+			sample.Bytes += uint64(size)
+		}
+		if sent-uint64(len(replies)) > sent/20 {
 			break
 		}
 	}
+	if e := ctx.Err(); e != nil {
+		return sample, e
+	}
 	sample.Loss = Loss(received, sent)
 	sample.RTT = Statistics(times, int(sent))
-	sample.Duration = time.Since(start)
+	sample.Duration = elapsed()
 	sample.BPS = Goodput(sample.Bytes, sample.Duration)
 	sample.Status = "complete"
 	if len(received) == 0 {

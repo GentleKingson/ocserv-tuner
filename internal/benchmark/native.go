@@ -35,6 +35,10 @@ func (s *Session) handle(c net.Conn, f frame) {
 	if f.Kind != "data" || f.Round < 1 || f.Round > s.Profile.Rounds || f.Flows < 1 || f.Flows > s.Profile.Flows || f.Bytes == 0 || f.Bytes > s.Profile.Bytes || f.Direction != "upload" && f.Direction != "download" || s.Profile.Direction != "both" && s.Profile.Direction != f.Direction {
 		return
 	}
+	if !s.reserve(f.Direction, f.Flows) {
+		return
+	}
+	defer s.release(f.Direction)
 	if s.budget.Take(f.Bytes) != f.Bytes {
 		return
 	}
@@ -46,11 +50,15 @@ func (s *Session) handle(c net.Conn, f frame) {
 		if _, e := io.ReadFull(c, goByte[:]); e != nil {
 			return
 		}
-		send(s.ctx, c, f.Bytes, s.Profile.Rate, uint64(f.Flows))
+		if send(s.ctx, c, f.Bytes, s.Profile.streamRate(), uint64(f.Flows)) == nil {
+			s.record(f)
+			writeFrame(c, frame{Kind: "sent", Seq: f.Seq, Bytes: f.Bytes})
+		}
 		return
 	}
 	n, e := io.CopyN(io.Discard, c, int64(f.Bytes))
 	if e == nil {
+		s.record(f)
 		writeFrame(c, frame{Kind: "received", Bytes: uint64(n), Seq: f.Seq})
 	}
 }
@@ -90,7 +98,7 @@ func send(ctx context.Context, c net.Conn, n, rate, flows uint64) error {
 	return nil
 }
 func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, ready chan<- error) (uint64, time.Duration, error) {
-	begin := time.Now()
+	elapsed := stopwatch()
 	conn, e := (&tls.Dialer{Config: s.config}).DialContext(ctx, "tcp", s.address)
 	if e != nil {
 		ready <- e
@@ -108,7 +116,7 @@ func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, re
 			e = errFrame
 		}
 	}
-	warm := time.Since(begin)
+	warm := elapsed()
 	ready <- e
 	if e != nil {
 		return 0, warm, e
@@ -123,9 +131,16 @@ func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, re
 			return 0, warm, e
 		}
 		n, e := io.CopyN(io.Discard, conn, int64(f.Bytes))
-		return uint64(n), warm, e
+		if e != nil {
+			return 0, warm, e
+		}
+		ack, e := readFrame(conn)
+		if e != nil || ack.Seq != f.Seq || ack.Kind != "sent" || ack.Bytes != f.Bytes {
+			return 0, warm, errFrame
+		}
+		return uint64(n), warm, nil
 	}
-	if e = send(ctx, conn, f.Bytes, s.Profile.Rate, uint64(f.Flows)); e != nil {
+	if e = send(ctx, conn, f.Bytes, s.Profile.streamRate(), uint64(f.Flows)); e != nil {
 		return 0, warm, e
 	}
 	reply, e := readFrame(conn)
@@ -155,7 +170,15 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		return sample, fmt.Errorf("route not authorized")
 	}
 	if r.Direction == "udp" {
-		return s.datagrams(ctx, r)
+		sample, e := s.datagrams(ctx, r)
+		if e != nil {
+			return sample, e
+		}
+		after, e := system.Route(ctx, dst)
+		if e != nil || !path.SameRoute(after) {
+			return sample, fmt.Errorf("UDP route changed")
+		}
+		return sample, nil
 	}
 	if r.Direction != "upload" && r.Direction != "download" && r.Direction != "both" || s.Profile.Direction != "both" && s.Profile.Direction != r.Direction {
 		return sample, errFrame
@@ -199,10 +222,31 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 			cancel()
 		}
 	}
-	begin := time.Now()
+	elapsed := stopwatch()
 	close(start)
+	finished := make(chan struct{})
+	loaded := make(chan Latency, 1)
+	go func() {
+		var timings []time.Duration
+		for {
+			start := stopwatch()
+			if _, e := s.Echo(ctx, 1, 0); e != nil {
+				loaded <- Statistics(timings, len(timings)+1)
+				return
+			}
+			timings = append(timings, start())
+			select {
+			case <-finished:
+				loaded <- Statistics(timings, len(timings))
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}()
 	wg.Wait()
-	sample.Duration = time.Since(begin)
+	sample.Duration = elapsed()
+	close(finished)
+	sample.Loaded = <-loaded
 	for _, res := range results {
 		if res.err != nil {
 			return sample, res.err

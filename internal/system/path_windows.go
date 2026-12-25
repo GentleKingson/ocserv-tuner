@@ -11,6 +11,9 @@ import (
 )
 
 func observePath(ctx context.Context, p *Path) {
+	if p.Source == "127.0.0.1" || p.Source == "::1" {
+		return
+	}
 	b, e := Exec(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$i="+strconv.Itoa(p.Index)+"; $a=Get-NetAdapter -InterfaceIndex $i; $s=$a|Get-NetAdapterStatistics; @{rx_bytes=$s.ReceivedBytes;tx_bytes=$s.SentBytes;dns_servers=@((Get-DnsClientServerAddress -InterfaceIndex $i).ServerAddresses).Count}|ConvertTo-Json -Compress")
 	var m map[string]*uint64
 	if e == nil && json.Unmarshal(b, &m) == nil {

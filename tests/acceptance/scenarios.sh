@@ -6,9 +6,9 @@ server_bin=$out/../build/ocserv-tuner
 echo "$current" | sha256sum | cut -d' ' -f1 > "$out/boot.before"
 probe_session() {
     local ip=$1 iface=$2 path=$3 label=$4 endpoint pid
-    local opts=()
-    if [[ $path == A ]]; then opts+=(--direct); fi
-    remote "$tuner" benchmark serve --path "$path" --bind "$ip" --credential-file /run/test-pair --yes --json "${opts[@]}" >"$label.server" 2>"$label.endpoint" &
+    local path_flags=()
+    if [[ $path == A ]]; then path_flags+=(--direct); fi
+    remote "$tuner" benchmark serve --path "$path" --bind "$ip" --credential-file /run/test-pair --yes --json "${path_flags[@]}" >"$label.server" 2>"$label.endpoint" &
     pid=$!
     for _ in {1..60}; do
         if grep -q '^Listening ' "$label.endpoint"; then break; fi
@@ -19,7 +19,7 @@ probe_session() {
     [[ $endpoint == "$ip":* ]]
     umask 077
     remote cat /run/test-pair >pair
-    client c1 "$client_bin" connect "$endpoint" --credential-file pair --interface "$iface" --samples 5 --yes "${opts[@]}" > "$label.client"
+    client c1 "$client_bin" connect "$endpoint" --credential-file pair --interface "$iface" --samples 5 --yes "${path_flags[@]}" > "$label.client"
     wait "$pid"
     python3 - "$label.client" "$label.server" <<'PY'
 import json,sys
@@ -29,11 +29,18 @@ if not a["Complete"] or a["BPS"] <= 0 or b["data"]["Before"]["BPS"]!=a["BPS"]:
 PY
     passed "$path"
 }
+check_runner() {
+    ip -4 route show default | sha256sum | cut -d' ' -f1 > "$out/route.$1"
+    sha256sum /etc/resolv.conf | cut -d' ' -f1 > "$out/dns.$1"
+    cmp "$out/route.before" "$out/route.$1"
+    cmp "$out/dns.before" "$out/dns.$1"
+}
 phase paths
 start c1 dtls
 ip -n c1 route get 192.0.2.1 | grep 'dev eth0'
 ip -n c1 route get 10.78.0.1 | grep 'dev tun0'
 ip -n c1 route get 198.51.100.2 | grep 'dev tun0'
+check_runner during
 probe_session 192.0.2.1 eth0 A direct
 probe_session 10.78.0.1 tun0 B baseline
 client c1 "$server_bin" benchmark --path C --interface tun0 --target 198.51.100.2:80 --yes --json >client-target
@@ -89,6 +96,7 @@ passed BOOT-RESTORE
 phase commit
 start c1 dtls
 apply_dpd 60 120s
+check_runner reconnect
 probe_session 10.78.0.1 tun0 B after
 remote "$tuner" confirm --json >commit
 id=$(python3 -c 'import json; print(json.load(open("commit"))["data"]["id"])')

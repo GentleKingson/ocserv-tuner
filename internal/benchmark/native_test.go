@@ -30,3 +30,35 @@ func TestLossAndGoodput(t *testing.T) {
 		}
 	}
 }
+func TestFreshSessionComparison(t *testing.T) {
+	var runs []Summary
+	for range 2 {
+		p, _ := Preset("quick")
+		p.Bytes = 65536
+		p.Rate = 1 << 20
+		s, e := Listen(t.Context(), netip.MustParseAddr("127.0.0.1"), p)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer s.Close()
+		c, e := Pair(t.Context(), s.Addr(), s.Credential())
+		if e != nil {
+			t.Fatal(e)
+		}
+		summary, e := c.Run(t.Context(), "lo", "TLS", 2)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if summary.Samples[0].Loaded.Count == 0 {
+			t.Error("missing loaded RTT")
+		}
+		if e = c.Finish(summary); e != nil {
+			t.Fatal(e)
+		}
+		c.Close()
+		runs = append(runs, summary)
+	}
+	if Compare(runs[0], runs[1], "throughput").Verdict == "Inconclusive" {
+		t.Fatal("new ephemeral port is not a route change")
+	}
+}

@@ -25,3 +25,21 @@ func TestZeroAndMismatch(t *testing.T) {
 		t.Fatal("partial")
 	}
 }
+func TestPerRoundProtocol(t *testing.T) {
+	a := Sample{Round: Round{Target: "10.0.0.1", Path: "B", Outer: "TLS", Direction: "upload", Bytes: 100, Flows: 1}, Bytes: 100, BPS: 100, Duration: 1, Warmup: 1, Status: "complete"}
+	b := a
+	b.Round.Outer = "DTLS"
+	if Compare(Summarize([]Sample{a, a}), Summarize([]Sample{b, a}), "throughput").Verdict != "Inconclusive" {
+		t.Fatal("hidden protocol change")
+	}
+	b = a
+	b.Warmup = 0
+	if Compare(Summarize([]Sample{a}), Summarize([]Sample{b}), "throughput").Verdict != "Inconclusive" {
+		t.Fatal("missing warmup")
+	}
+	b = a
+	b.Bytes = 1
+	if Compare(Summarize([]Sample{a}), Summarize([]Sample{b}), "throughput").Verdict != "Inconclusive" {
+		t.Fatal("truncated sample")
+	}
+}

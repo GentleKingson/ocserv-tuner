@@ -22,3 +22,10 @@ func TestUnsupportedPMTU(t *testing.T) {
 		t.Fatal("missing")
 	}
 }
+
+func TestIPerfPath(t *testing.T) {
+	_, e := IPerf(t.Context(), Round{Path: "C", Target: "127.0.0.1:1", Device: "not-the-loopback", Controlled: true, Duration: time.Second, Bytes: 1024, Direction: "upload"})
+	if e == nil {
+		t.Fatal("unverified route")
+	}
+}

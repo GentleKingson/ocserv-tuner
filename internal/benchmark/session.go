@@ -26,6 +26,9 @@ type credential struct {
 	Expires        time.Time
 }
 type Session struct {
+	receipts   map[receipt]traffic
+	active     map[string]int
+	udpSent    atomic.Uint64
 	result     Summary
 	Profile    Profile
 	ctx        context.Context
@@ -164,12 +167,8 @@ func (s *Session) serve() {
 						if _, e = io.ReadFull(c, raw); e != nil || strict(raw, &summary) != nil || !summary.Complete || len(summary.Samples) == 0 || len(summary.Samples) > 64 {
 							return
 						}
-						var received uint64
-						for _, v := range summary.Samples {
-							if v.Bytes > s.Profile.Bytes-received || v.Round.Path != s.Profile.Path || v.Status != "complete" {
-								return
-							}
-							received += v.Bytes
+						if !s.validateSummary(summary) {
+							return
 						}
 						s.result = Summarize(summary.Samples)
 						writeFrame(c, frame{Kind: "done"})

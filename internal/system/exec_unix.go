@@ -12,7 +12,13 @@ import (
 )
 
 func Exec(ctx context.Context, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	limit := 3 * time.Second
+	if name == "iperf3" {
+		if until, ok := ctx.Deadline(); ok {
+			limit = min(time.Until(until), 30*time.Minute)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "SYSTEMD_PAGER=cat"}

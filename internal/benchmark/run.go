@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"time"
 )
 
@@ -37,7 +38,7 @@ func (s *Session) Run(ctx context.Context, device, outer string, count int) (Sum
 			}
 		}
 		run := func(direction string, concurrency int) error {
-			r := Round{Number: n, Flows: concurrency, Direction: direction, Path: p.Path, Target: s.address, Device: device, Outer: outer, Bytes: per, Duration: p.Duration, Rate: p.Rate}
+			r := Round{Number: n, Flows: concurrency, Direction: direction, Path: p.Path, Target: netip.MustParseAddrPort(s.address).Addr().String(), Device: device, Outer: outer, Bytes: per, Duration: p.Duration, Rate: p.Rate}
 			if direction == "udp" {
 				r.Bytes = min(per, 240000)
 			}
@@ -67,6 +68,7 @@ func (s *Session) Run(ctx context.Context, device, outer string, count int) (Sum
 	return Summarize(samples), nil
 }
 func (s *Session) Finish(summary Summary) error {
+	s.control.SetDeadline(s.budget.until)
 	data, e := json.Marshal(summary)
 	if e != nil || len(data) > 256<<10 {
 		return errFrame

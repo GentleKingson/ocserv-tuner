@@ -13,9 +13,15 @@ type NetworkState struct {
 	SSH, Tunnel, DTLS, Reconnect, Timeout, Commit bool
 }
 
-func CheckTopology(a, b NetworkState) error {
+func CheckRunner(a, b NetworkState) error {
 	if a.Route == "" || a.DNS == "" || a.Route != b.Route || a.DNS != b.DNS {
 		return fmt.Errorf("runner network changed")
+	}
+	return nil
+}
+func CheckTopology(a, b NetworkState) error {
+	if e := CheckRunner(a, b); e != nil {
+		return e
 	}
 	if a.Boot == "" || b.Boot == "" || a.Boot == b.Boot {
 		return fmt.Errorf("missing guest reboot evidence")
@@ -47,6 +53,11 @@ func verify(dir string) error {
 	b.Reconnect = ok("RECONNECT")
 	b.Timeout = ok("TIMEOUT")
 	b.Commit = ok("COMMIT") && ok("BOOT-RESTORE")
+	for _, phase := range []string{"during", "reconnect"} {
+		if e := CheckRunner(a, NetworkState{Route: read("route." + phase), DNS: read("dns." + phase)}); e != nil {
+			return e
+		}
+	}
 	return CheckTopology(a, b)
 }
 func main() {

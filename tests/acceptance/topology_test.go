@@ -16,3 +16,9 @@ func TestRunnerIsolation(t *testing.T) {
 		}
 	}
 }
+func TestDuringTunnel(t *testing.T) {
+	a := NetworkState{Route: "r", DNS: "d"}
+	if CheckRunner(a, NetworkState{Route: "r", DNS: "vpn"}) == nil {
+		t.Fatal("temporary DNS hijack")
+	}
+}

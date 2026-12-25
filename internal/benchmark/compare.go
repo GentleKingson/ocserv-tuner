@@ -35,7 +35,7 @@ func Summarize(samples []Sample) Summary {
 	var rates, tail, loss, cpu, jitter, loaded []float64
 	for _, v := range samples {
 		r := v.Round
-		if v.Status != "complete" || v.Duration <= 0 {
+		if v.Status != "complete" || v.Duration <= 0 || r.Direction != "udp" && (v.Warmup <= 0 || v.Bytes != r.Bytes) || len(samples) > 0 && r.Outer != samples[0].Round.Outer {
 			s.Complete = false
 		}
 		s.Outer = r.Outer
@@ -84,7 +84,9 @@ func Compare(a, b Summary, mode string) Comparison {
 	for i, x := range a.Samples {
 		y := b.Samples[i]
 		r := x.Round
-		r.Outer = y.Round.Outer
+		if b.ExpectedDTLS && r.Outer == "TLS" && y.Round.Outer == "DTLS" {
+			r.Outer = y.Round.Outer
+		}
 		if r != y.Round || x.Status != y.Status {
 			return c
 		}

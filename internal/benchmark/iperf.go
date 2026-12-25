@@ -33,12 +33,24 @@ func parseIPerf(b []byte) (Sample, error) {
 }
 func IPerf(ctx context.Context, r Round) (Sample, error) {
 	skip := Sample{Round: r, Status: "skipped", Reason: "requires isolated endpoint and enforceable limits"}
-	if !r.Controlled || runtime.GOOS == "windows" || r.Bytes < 1024 || r.Bytes > 1<<40 || r.Duration <= 0 || r.Direction != "download" && r.Direction != "upload" {
+	if !r.Controlled || r.Bytes < 1024 || r.Bytes > 1<<40 || r.Duration <= 0 || r.Direction != "download" && r.Direction != "upload" {
 		return skip, nil
 	}
 	addr, e := netip.ParseAddrPort(r.Target)
 	if e != nil {
 		return skip, e
+	}
+	p, e := system.Route(ctx, addr.Addr())
+	if e != nil {
+		return skip, e
+	}
+	if r.Device != "" || r.Path == "C" || r.Path == "B" {
+		if e = system.VerifyPath(p, r.Device); e != nil {
+			return skip, e
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return skip, nil
 	}
 	help, e := system.Exec(ctx, "iperf3", "--help")
 	if e != nil {
@@ -49,7 +61,7 @@ func IPerf(ctx context.Context, r Round) (Sample, error) {
 			return skip, nil
 		}
 	}
-	args := []string{"-c", addr.Addr().String(), "-p", strconv.Itoa(int(addr.Port())), "-J", "-l", "1024", "-n", strconv.FormatUint(r.Bytes/1024*1024, 10)}
+	args := []string{"-B", p.Source, "-c", addr.Addr().String(), "-p", strconv.Itoa(int(addr.Port())), "-J", "-l", "1024", "-n", strconv.FormatUint(r.Bytes/1024*1024, 10)}
 	if r.Direction == "download" {
 		args = append(args, "-R")
 	}
@@ -61,6 +73,10 @@ func IPerf(ctx context.Context, r Round) (Sample, error) {
 	}
 	sample, e := parseIPerf(b)
 	if e != nil || sample.Bytes > r.Bytes {
+		return skip, errFrame
+	}
+	after, e := system.Route(ctx, addr.Addr())
+	if e != nil || !p.SameRoute(after) {
 		return skip, errFrame
 	}
 	sample.Round = r
