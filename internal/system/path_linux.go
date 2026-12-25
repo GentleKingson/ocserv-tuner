@@ -19,6 +19,11 @@ func observePath(ctx context.Context, p *Path) {
 	if _, e := os.Stat("/sys/class/net/" + p.Device + "/wireless"); e == nil {
 		p.Metrics["wireless"] = Valid("sysfs", uint64(1))
 	}
+	if raw, err := Read("/proc/net/snmp"); err == nil {
+		if n, ok := tcpRetrans(raw); ok {
+			p.Metrics["retrans"] = Valid("TCP RetransSegs", n)
+		}
+	}
 	if raw, e := Read("/proc/stat"); e == nil {
 		values := strings.Fields(strings.SplitN(raw, "\n", 2)[0])
 		if len(values) >= 9 {
@@ -37,4 +42,24 @@ func observePath(ctx context.Context, p *Path) {
 			p.Metrics["total"] = Valid("CPU ticks", total)
 		}
 	}
+}
+
+func tcpRetrans(raw string) (uint64, bool) {
+	lines := strings.Split(raw, "\n")
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "Tcp:") || i+1 >= len(lines) {
+			continue
+		}
+		keys, values := strings.Fields(line), strings.Fields(lines[i+1])
+		if len(values) != len(keys) || values[0] != "Tcp:" {
+			return 0, false
+		}
+		for j, key := range keys {
+			if key == "RetransSegs" {
+				n, err := strconv.ParseUint(values[j], 10, 64)
+				return n, err == nil
+			}
+		}
+	}
+	return 0, false
 }

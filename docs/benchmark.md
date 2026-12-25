@@ -18,7 +18,11 @@ ocserv-tuner-client connect 10.78.0.1:43210 --credential-file ./pair --interface
 
 默认 B 走隧道。A 公网直连要求服务端 --path A --direct，客户端也须 --direct。C 和 D 分别在 VPN 端与服务器对同一个受控目标运行 benchmark --target IP:PORT --yes，C 另加 --path C --interface tun0。无目标时仅被动观测。diagnose --deep 要求指定目标并用 --yes 同意。iperf3 仅用于已隔离端点，通过 --engine iperf3 --direction download 或 upload 选择。
 
+Linux 报告中的 Samples[].Client 记录每次传输期间的客户端指标，Server 记录配对后整个会话的服务端指标。CPU 是主机忙碌时间占比，Retrans 是所在网络命名空间的 TCP 重传段增量。其他业务也会影响这两个值。计数器缺失、重置或 CPU 采样间隔过短时，相应字段显示 null。
+
 ## 对比和报告
+
+比较 B 路径时，两次连接都要核实并传入 --outer。协议未知，或延迟模式缺少足够的 P95 样本时，结果为 Inconclusive。
 
 benchmark history、benchmark show ID、benchmark compare ID1 ID2 和 benchmark export ID 默认使用 /var/lib/ocserv-tuner/reports，可在 ID 前用 --reports 指定目录。只分享 export 的摘要，原始报告包含路径信息。
 

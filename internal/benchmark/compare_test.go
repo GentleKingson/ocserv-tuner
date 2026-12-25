@@ -43,3 +43,22 @@ func TestPerRoundProtocol(t *testing.T) {
 		t.Fatal("truncated sample")
 	}
 }
+
+func TestIncompleteEvidence(t *testing.T) {
+	a := Summary{Complete: true, Path: "B", Outer: "unknown", BPS: 100}
+	b := a
+	b.BPS = 200
+	if Compare(a, b, "throughput").Verdict != "Inconclusive" {
+		t.Fatal("VPN protocol unknown")
+	}
+	a.Outer, b.Outer = "TLS", "TLS"
+	a.P95 = 12
+	if Compare(a, b, "latency").Verdict != "Inconclusive" {
+		t.Fatal("missing tail latency treated as zero")
+	}
+	a.Loss, b.Loss = 2, 1
+	c := Compare(a, b, "stability")
+	if c.LossPercent == nil || *c.LossPercent != -50 {
+		t.Fatal("missing loss delta")
+	}
+}

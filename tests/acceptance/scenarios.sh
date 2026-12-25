@@ -21,16 +21,15 @@ probe_session() {
     if [[ $path == B ]]; then path_flags+=(--outer DTLS); fi
     client c1 "$client_bin" connect "$endpoint" --credential-file pair --interface "$iface" --samples 5 --yes "${path_flags[@]}" > "$label.client"
     wait "$pid"
-    python3 - "$label.client" "$label.server" <<'PY'
+    python3 - "$label.client" "$label.server" >"$out/$label.json" <<'PY'
 import json,sys
 a,b=[json.load(open(x)) for x in sys.argv[1:]]
 if not a["Complete"] or a["BPS"] <= 0 or b["data"]["Before"]["BPS"]!=a["BPS"]:
     sys.exit("missing goodput evidence")
-PY
-    python3 - "$label.client" >"$out/$label.json" <<'PY'
-import json,sys
-summary=json.load(open(sys.argv[1]))
-print(json.dumps({key:summary[key] for key in ("Path","Outer","Budget","BPS","Complete")}))
+result={key:a[key] for key in ("Path","Outer","Budget","BPS","Complete")}
+result["Server"]=b["data"]["Before"]["Server"]
+result["Client"]=a["Samples"][0]["Client"]
+print(json.dumps(result))
 PY
     passed "$path"
 }

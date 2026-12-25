@@ -13,6 +13,7 @@ func TestLossAndGoodput(t *testing.T) {
 	}
 	p, _ := Preset("quick")
 	p.Flows = 4
+	p.Rate = 10000000
 	server, e := Listen(t.Context(), netip.MustParseAddr("127.0.0.1"), p)
 	if e != nil {
 		t.Fatal(e)

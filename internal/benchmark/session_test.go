@@ -136,3 +136,21 @@ func TestUDPChallengeConsumed(t *testing.T) {
 		}
 	}
 }
+
+func TestUDPNeedsExplicitRate(t *testing.T) {
+	p, _ := Preset("quick")
+	server, err := Listen(t.Context(), netip.MustParseAddr("127.0.0.1"), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := Pair(t.Context(), server.Addr(), server.Credential())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_, err = client.Measure(t.Context(), Round{Direction: "udp", Bytes: 65536, Flows: 1, Number: 1, Rate: 10000000})
+	if err != errFrame {
+		t.Fatalf("expected refusal before sending UDP, got %v", err)
+	}
+}

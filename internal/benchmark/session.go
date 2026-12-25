@@ -15,9 +15,12 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
 
 type credential struct {
@@ -28,6 +31,7 @@ type credential struct {
 type Session struct {
 	receipts   map[receipt]traffic
 	active     map[string]int
+	fanout     map[string]int
 	udpSent    atomic.Uint64
 	result     Summary
 	Profile    Profile
@@ -156,6 +160,14 @@ func (s *Session) serve() {
 				timer := time.AfterFunc(s.Profile.Duration, s.cancel)
 				defer timer.Stop()
 				c.SetDeadline(s.budget.until)
+				var start system.Path
+				if runtime.GOOS == "linux" {
+					var err error
+					start, err = system.Route(s.ctx, peer)
+					if err != nil {
+						return
+					}
+				}
 				if writeFrame(c, reply) != nil {
 					return
 				}
@@ -170,7 +182,15 @@ func (s *Session) serve() {
 						if !s.validateSummary(summary) {
 							return
 						}
-						s.result = Summarize(summary.Samples)
+						result := Summarize(summary.Samples)
+						if runtime.GOOS == "linux" {
+							end, err := system.Route(s.ctx, peer)
+							if err != nil || !start.SameRoute(end) {
+								return
+							}
+							result.Server = resourceDelta(start, end)
+						}
+						s.result = result
 						writeFrame(c, frame{Kind: "done"})
 						return
 					}

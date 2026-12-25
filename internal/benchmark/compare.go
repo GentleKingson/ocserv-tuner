@@ -15,6 +15,7 @@ type Summary struct {
 	Duration                                             time.Duration
 	BPS, P95, Loaded, Jitter, Loss, CPU, Spread          float64
 	ExpectedDTLS                                         bool
+	Server                                               Resources
 }
 type Comparison struct {
 	ID, Transaction, Mode, Verdict, Reason string
@@ -57,8 +58,8 @@ func Summarize(samples []Sample) Summary {
 		if v.Loss.Sent > 0 {
 			loss = append(loss, 100*float64(v.Loss.Lost)/float64(v.Loss.Sent))
 		}
-		if v.CPU > 0 {
-			cpu = append(cpu, v.CPU)
+		if v.Client.CPU != nil {
+			cpu = append(cpu, *v.Client.CPU)
 		}
 		if v.Loaded.Count >= 20 {
 			loaded = append(loaded, v.Loaded.P50-v.RTT.P50)
@@ -78,6 +79,12 @@ func Summarize(samples []Sample) Summary {
 }
 func Compare(a, b Summary, mode string) Comparison {
 	c := Comparison{Before: a, After: b, Mode: mode, Verdict: "Inconclusive", Reason: "missing or incompatible samples"}
+	if a.Path == "B" && (a.Outer != "TLS" && a.Outer != "DTLS" || b.Outer != "TLS" && b.Outer != "DTLS") {
+		return c
+	}
+	if mode == "latency" && (a.P95 <= 0 || b.P95 <= 0) {
+		return c
+	}
 	if !a.Complete || !b.Complete || a.Device != b.Device || a.Target != b.Target || a.Path != b.Path || a.Engine != b.Engine || a.Direction != b.Direction || a.Flows != b.Flows || a.Size != b.Size || a.Budget != b.Budget || a.Duration != b.Duration || a.Load != b.Load || len(a.Samples) != len(b.Samples) {
 		return c
 	}
@@ -99,6 +106,10 @@ func Compare(a, b Summary, mode string) Comparison {
 		c.ThroughputPercent = &v
 	}
 	c.LossPoints = b.Loss - a.Loss
+	if a.Loss > 0 {
+		percent := 100 * c.LossPoints / a.Loss
+		c.LossPercent = &percent
+	}
 	if a.BPS == 0 && a.P95 == 0 && a.Loss == 0 && a.Loaded == 0 {
 		return c
 	}
@@ -117,10 +128,17 @@ func Compare(a, b Summary, mode string) Comparison {
 	balanced := mode == "balanced" || mode == "auto"
 	check(b.BPS-a.BPS, max(.05*a.BPS, a.Spread+b.Spread), balanced || mode == "throughput")
 	check(a.Loaded-b.Loaded, max(5, .1*a.Loaded), balanced || mode == "latency")
-	check(a.P95-b.P95, .1*a.P95, mode == "latency")
+	if a.P95 > 0 && b.P95 > 0 {
+		check(a.P95-b.P95, .1*a.P95, mode == "latency")
+	}
 	check(a.Jitter-b.Jitter, .15*a.Jitter, mode == "latency")
 	check(-c.LossPoints, .2, balanced || mode == "stability")
-	check(a.CPU-b.CPU, 5, false)
+	if a.Server.CPU != nil && b.Server.CPU != nil {
+		check(*a.Server.CPU-*b.Server.CPU, 5, false)
+	}
+	if a.CPU > 0 && b.CPU > 0 {
+		check(a.CPU-b.CPU, 5, false)
+	}
 	c.Reason = ""
 	switch {
 	case good && cost:

@@ -27,7 +27,7 @@ type Sample struct {
 	RTT, Loaded, Connect    Latency
 	Loss                    PacketLoss
 	Status, Reason          string
-	CPU                     float64
+	Client                  Resources
 	ExactPMTU, NATConfirmed bool
 }
 
@@ -178,6 +178,7 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		if e != nil || !path.SameRoute(after) {
 			return sample, fmt.Errorf("UDP route changed")
 		}
+		sample.Client = resourceDelta(path, after)
 		return sample, nil
 	}
 	if r.Direction != "upload" && r.Direction != "download" && r.Direction != "both" || s.Profile.Direction != "both" && s.Profile.Direction != r.Direction {
@@ -260,6 +261,7 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 	}
 	sample.BPS = Goodput(sample.Bytes, sample.Duration)
 	sample.Status = "complete"
+	sample.Client = resourceDelta(path, after)
 	return sample, nil
 }
 func (s *Session) Echo(ctx context.Context, count int, interval time.Duration) (Latency, error) {

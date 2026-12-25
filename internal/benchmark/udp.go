@@ -74,7 +74,7 @@ func (s *Session) serveUDP() {
 		s.mu.Lock()
 		key, ip := s.key, s.peer
 		s.mu.Unlock()
-		if key == "" || addr.Addr().Unmap() != ip || n > 1500 || !validTag(key, b[:n]) || s.Profile.Direction != "both" || time.Now().After(s.budget.until) {
+		if s.Profile.Rate == 0 || key == "" || addr.Addr().Unmap() != ip || n > 1500 || !validTag(key, b[:n]) || s.Profile.Direction != "both" || time.Now().After(s.budget.until) {
 			continue
 		}
 		seq := binary.BigEndian.Uint64(b[32:])
@@ -103,16 +103,14 @@ func (s *Session) serveUDP() {
 			if !s.acceptUDP(addr, key) || s.budget.Take(uint64(n)*2) != uint64(n)*2 {
 				continue
 			}
-			if s.Profile.Rate > 0 {
-				delay, e := Estimate(uint64(n*2), s.Profile.Rate)
-				if e != nil {
-					return
-				}
-				if e = sleep(s.ctx, time.Until(next)); e != nil {
-					return
-				}
-				next = time.Now().Add(delay)
+			delay, e := Estimate(uint64(n*2), s.Profile.Rate)
+			if e != nil {
+				return
 			}
+			if e = sleep(s.ctx, time.Until(next)); e != nil {
+				return
+			}
+			next = time.Now().Add(delay)
 			s.udpSent.Add(uint64(n))
 			b[40] = 6
 		default:
@@ -127,7 +125,7 @@ func (s *Session) serveUDP() {
 }
 func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 	sample := Sample{Round: r, Status: "invalid"}
-	if s.Profile.Direction != "both" || r.Rate == 0 || r.Rate > 1e12 || s.Profile.Rate > 0 && r.Rate > s.Profile.Rate {
+	if s.Profile.Direction != "both" || r.Rate == 0 || r.Rate > 1e12 || r.Rate > s.Profile.Rate {
 		return sample, errFrame
 	}
 	if s.udp == nil {

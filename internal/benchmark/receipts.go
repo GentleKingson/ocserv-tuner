@@ -74,10 +74,12 @@ func (s *Session) reserve(direction string, n int) bool {
 	defer s.mu.Unlock()
 	if s.active == nil {
 		s.active = map[string]int{}
+		s.fanout = map[string]int{}
 	}
-	if s.active[direction] >= n || s.active[direction] >= s.Profile.Flows {
+	if n < 1 || n > s.Profile.Flows || s.active[direction] >= n || (s.active[direction] > 0 && s.fanout[direction] != n) {
 		return false
 	}
+	s.fanout[direction] = n
 	s.active[direction]++
 	return true
 }
