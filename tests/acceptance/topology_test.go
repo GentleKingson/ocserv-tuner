@@ -22,3 +22,17 @@ func TestDuringTunnel(t *testing.T) {
 		t.Fatal("temporary DNS hijack")
 	}
 }
+
+func TestConditions(t *testing.T) {
+	evidence := []string{"low", "normal", "regional", "long", "weak", "severe", "asymmetric", "CPU"}
+	if !conditionsPassed(evidence) {
+		t.Fatal("complete matrix rejected")
+	}
+	for i := range evidence {
+		partial := append([]string{}, evidence...)
+		partial[i] = ""
+		if conditionsPassed(partial) {
+			t.Fatal("missing", evidence[i])
+		}
+	}
+}

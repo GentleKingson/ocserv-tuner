@@ -208,7 +208,7 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		if uint64(i) < r.Bytes%uint64(count) {
 			n++
 		}
-		f := frame{Kind: "data", Token: s.key, ID: s.cred.ID, Seq: s.seq.Add(1), Round: r.Number, Flows: r.Flows, Bytes: n, Direction: direction}
+		f := frame{Bidirectional: r.Direction == "both", Kind: "data", Token: s.key, ID: s.cred.ID, Seq: s.seq.Add(1), Round: r.Number, Flows: r.Flows, Bytes: n, Direction: direction}
 		wg.Go(func() {
 			a, b, e := s.stream(ctx, f, start, ready)
 			results[i] = result{a, b, e}

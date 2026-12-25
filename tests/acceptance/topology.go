@@ -31,6 +31,15 @@ func CheckTopology(a, b NetworkState) error {
 	}
 	return nil
 }
+func conditionsPassed(passed []string) bool {
+	for _, name := range []string{"low", "normal", "regional", "long", "weak", "severe", "asymmetric", "CPU"} {
+		if !slices.Contains(passed, name) {
+			return false
+		}
+	}
+	return true
+}
+
 func verify(dir string) error {
 	var err error
 	read := func(name string) string {
@@ -45,6 +54,9 @@ func verify(dir string) error {
 	passed := strings.Fields(read("passed"))
 	if err != nil {
 		return err
+	}
+	if !conditionsPassed(passed) {
+		return fmt.Errorf("missing network or CPU pressure evidence")
 	}
 	ok := func(key string) bool { return slices.Contains(passed, key) }
 	b.SSH = ok("SSH")

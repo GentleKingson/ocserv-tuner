@@ -62,3 +62,31 @@ func TestFreshSessionComparison(t *testing.T) {
 		t.Fatal("new ephemeral port is not a route change")
 	}
 }
+
+func TestStandardAndFullReceipts(t *testing.T) {
+	for _, name := range []string{"standard", "full"} {
+		p, _ := Preset(name)
+		p.Bytes = 2 << 20
+		p.Rate = 100000000
+		s, e := Listen(t.Context(), netip.MustParseAddr("127.0.0.1"), p)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer s.Close()
+		c, e := Pair(t.Context(), s.Addr(), s.Credential())
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		summary, e := c.Run(t.Context(), "lo", "TLS", 1)
+		if e != nil {
+			t.Fatal(name, e)
+		}
+		if e = c.Finish(summary); e != nil {
+			t.Fatal(name, e)
+		}
+		if got, e := s.Result(); e != nil || !got.Complete || got.Budget > p.Bytes {
+			t.Fatal(name, e)
+		}
+	}
+}

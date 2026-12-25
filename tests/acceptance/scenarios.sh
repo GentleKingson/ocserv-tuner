@@ -17,8 +17,8 @@ probe_session() {
     done
     endpoint=$(awk '/^Listening /{print $2}' "$label.endpoint")
     [[ $endpoint == "$ip":* ]]
-    umask 077
-    remote cat /run/test-pair >pair
+    (umask 077; remote cat /run/test-pair >pair)
+    if [[ $path == B ]]; then path_flags+=(--outer DTLS); fi
     client c1 "$client_bin" connect "$endpoint" --credential-file pair --interface "$iface" --samples 5 --yes "${path_flags[@]}" > "$label.client"
     wait "$pid"
     python3 - "$label.client" "$label.server" <<'PY'
@@ -26,6 +26,11 @@ import json,sys
 a,b=[json.load(open(x)) for x in sys.argv[1:]]
 if not a["Complete"] or a["BPS"] <= 0 or b["data"]["Before"]["BPS"]!=a["BPS"]:
     sys.exit("missing goodput evidence")
+PY
+    python3 - "$label.client" >"$out/$label.json" <<'PY'
+import json,sys
+summary=json.load(open(sys.argv[1]))
+print(json.dumps({key:summary[key] for key in ("Path","Outer","Budget","BPS","Complete")}))
 PY
     passed "$path"
 }
@@ -69,6 +74,12 @@ for scenario in low normal regional long weak severe asymmetric; do
     ip netns exec c1 tc qdisc del dev eth0 root
     passed "$scenario"
 done
+phase cpu
+remote systemctl set-property --runtime ocserv.service CPUQuota=25%
+remote systemctl show ocserv.service -p CPUQuotaPerSecUSec > "$out/cpu.log"
+probe_session 10.78.0.1 tun0 B constrained
+remote systemctl set-property --runtime ocserv.service CPUQuota=
+passed CPU
 apply_dpd() {
     local value=$1 timeout=$2 rc=0
     remote "$tuner" apply --quick --module ocserv --service ocserv.service --set "dpd=$value" --rollback-timeout "$timeout" --yes --alternate-access --json >transaction || rc=$?

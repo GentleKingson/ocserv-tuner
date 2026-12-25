@@ -6,6 +6,7 @@ import (
 )
 
 type receipt struct {
+	both         bool
 	round, flows int
 	direction    string
 }
@@ -20,7 +21,7 @@ func (s *Session) record(f frame) {
 	if s.receipts == nil {
 		s.receipts = map[receipt]traffic{}
 	}
-	k := receipt{f.Round, f.Flows, f.Direction}
+	k := receipt{f.Bidirectional, f.Round, f.Flows, f.Direction}
 	r := s.receipts[k]
 	r.streams++
 	r.bytes += f.Bytes
@@ -54,7 +55,7 @@ func (s *Session) validateSummary(summary Summary) bool {
 		}
 		var total uint64
 		for _, d := range dirs {
-			k := receipt{r.Number, r.Flows, d}
+			k := receipt{r.Direction == "both", r.Number, r.Flows, d}
 			data, ok := s.receipts[k]
 			if !ok || data.streams != r.Flows {
 				return false

@@ -4,7 +4,7 @@ build:
 test:
 	go test -timeout 120s ./...
 check:
-	@files=$$(gofmt -l cmd internal) && { test -z "$$files" || { echo "$$files"; exit 1; }; }
+	@files=$$(gofmt -l cmd internal tests/acceptance) && { test -z "$$files" || { echo "$$files"; exit 1; }; }
 	go vet ./...
 	$(MAKE) test
 
