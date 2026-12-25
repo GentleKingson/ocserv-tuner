@@ -1,0 +1,27 @@
+# 跨平台 VPN 测速
+
+服务端仅支持 Linux x64。运行 make clients 构建 Linux x64、Windows x64、macOS x64 和 ARM64 客户端。先用 OpenConnect 连接 VPN。测速工具不接收 VPN 登录密码，也不会改路由或 DNS。
+
+## 在受控网络测试
+
+```sh
+ocserv-tuner benchmark serve --bind 10.78.0.1 --credential-file /run/tuner-pair --yes
+```
+
+服务端向标准错误显示监听地址和动态端口。通过独立可信通道将临时文件复制给客户端，限制为当前用户可读。将示例端口替换为实际端口，指定到目标的真实 VPN 接口。
+
+```sh
+ocserv-tuner-client connect 10.78.0.1:43210 --credential-file ./pair --interface tun0 --yes
+```
+
+凭据五分钟内一次兑换。客户端副本用完立即删除。默认 Quick 5 MiB，Standard 256 MiB，Full 1 GiB，Stability 100 MiB。服务端 --preset 使用小写，客户端 --max-bytes 默认 5242880。更大额度须在客户端显式提高。限额是测试载荷，不含握手和隧道开销。--rate 为 bit/s，Full 使用该上限测试 UDP Echo。--outer TLS 或 DTLS 用于记录已由 OpenConnect 核对的协议，默认为 unknown。
+
+默认 B 走隧道。A 公网直连要求服务端 --path A --direct，客户端也须 --direct。C 和 D 分别在 VPN 端与服务器对同一个受控目标运行 benchmark --target IP:PORT --yes，C 另加 --path C --interface tun0。无目标时仅被动观测。diagnose --deep 要求指定目标并用 --yes 同意。iperf3 仅用于已隔离端点，通过 --engine iperf3 --direction download 或 upload 选择。
+
+## 对比和报告
+
+benchmark history、benchmark show ID、benchmark compare ID1 ID2 和 benchmark export ID 默认使用 /var/lib/ocserv-tuner/reports，可在 ID 前用 --reports 指定目录。只分享 export 的摘要，原始报告包含路径信息。
+
+benchmark --compare 同时需要 --bind、--credential-file、明确的调优参数、--alternate-access 和 --yes。两次配对使用不同凭据和动态端口，各占总载荷一半。复测按预设时限执行，结束或中断均恢复。apply --compare 默认保留人工确认，附加 --temporary 时也会恢复。仅在有独立管理通道且安装了恢复单元的隔离来宾试用。
+
+真实 macOS 和 Windows 验收应核对连接前后的网卡、分流路由、DNS、协议和重连。Windows 凭据文件须用本机 ACL 限制读取。原生回环和交叉编译不能替代真实 VPN 测试。

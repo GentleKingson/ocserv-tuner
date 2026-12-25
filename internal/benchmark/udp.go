@@ -1,0 +1,216 @@
+package benchmark
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"net/netip"
+	"time"
+)
+
+type PacketLoss struct{ Sent, Lost, Duplicates, Reordered, Longest uint64 }
+
+func Loss(seq []uint64, sent uint64) PacketLoss {
+	out := PacketLoss{Sent: sent}
+	seen := map[uint64]bool{}
+	var last uint64
+	for _, n := range seq {
+		if n == 0 || n > sent {
+			continue
+		}
+		if seen[n] {
+			out.Duplicates++
+			continue
+		}
+		seen[n] = true
+		if n < last {
+			out.Reordered++
+		}
+		last = max(last, n)
+	}
+	out.Lost = sent - uint64(len(seen))
+	var gap uint64
+	for n := range sent {
+		if seen[n+1] {
+			gap = 0
+		} else {
+			gap++
+			out.Longest = max(gap, out.Longest)
+		}
+	}
+	return out
+}
+
+// Each datagram is bound to a temporary TLS-issued key. The first two
+// exchanges prove return reachability before an echo can carry payload.
+func sign(key string, b []byte) {
+	m := hmac.New(sha256.New, []byte(key))
+	m.Write(b[32:])
+	copy(b, m.Sum(nil))
+}
+func validTag(key string, b []byte) bool {
+	if len(b) < 72 {
+		return false
+	}
+	m := hmac.New(sha256.New, []byte(key))
+	m.Write(b[32:])
+	return hmac.Equal(b[:32], m.Sum(nil))
+}
+func (s *Session) serveUDP() {
+	b := make([]byte, 1501)
+	var peer netip.AddrPort
+	var challenge string
+	var last uint64
+	for {
+		n, addr, e := s.udp.ReadFromUDPAddrPort(b)
+		if e != nil {
+			return
+		}
+		s.mu.Lock()
+		key, ip := s.key, s.peer
+		s.mu.Unlock()
+		if key == "" || addr.Addr().Unmap() != ip || n > 1500 || !validTag(key, b[:n]) || s.Profile.Direction != "both" || time.Now().After(s.budget.until) {
+			continue
+		}
+		seq := binary.BigEndian.Uint64(b[32:])
+		if seq <= last {
+			continue
+		}
+		switch b[40] {
+		case 1:
+			if peer.IsValid() {
+				continue
+			}
+			peer = addr
+			challenge = rand.Text()
+			copy(b[41:67], challenge)
+			b[40] = 2
+		case 3:
+			if addr != peer || challenge == "" || string(b[41:67]) != challenge {
+				continue
+			}
+			s.mu.Lock()
+			s.udpPeer = addr
+			s.mu.Unlock()
+			b[40] = 4
+		case 5:
+			if !s.acceptUDP(addr, key) || s.budget.Take(uint64(n)*2) != uint64(n)*2 {
+				continue
+			}
+			b[40] = 6
+		default:
+			continue
+		}
+		last = seq
+		sign(key, b[:n])
+		if _, e = s.udp.WriteToUDPAddrPort(b[:n], addr); e != nil {
+			return
+		}
+	}
+}
+func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
+	sample := Sample{Round: r, Status: "invalid"}
+	if s.Profile.Direction != "both" || r.Rate == 0 || r.Rate > 1e12 || s.Profile.Rate > 0 && r.Rate > s.Profile.Rate {
+		return sample, errFrame
+	}
+	if s.udp == nil {
+		c, e := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(s.address)))
+		if e != nil {
+			return sample, e
+		}
+		s.udp = c
+		context.AfterFunc(s.ctx, func() { c.Close() })
+	}
+	c := s.udp
+	stop := context.AfterFunc(ctx, func() { c.SetDeadline(time.Now()) })
+	defer stop()
+	exchange := func(b []byte, kind byte) (time.Duration, error) {
+		if e := ctx.Err(); e != nil {
+			return 0, e
+		}
+		seq := s.seq.Add(1)
+		binary.BigEndian.PutUint64(b[32:], seq)
+		b[40] = kind
+		sign(s.key, b)
+		start := time.Now()
+		c.SetDeadline(minTime(start.Add(500*time.Millisecond), s.budget.until))
+		if _, e := c.Write(b); e != nil {
+			return 0, e
+		}
+		n, e := c.Read(b)
+		if e != nil {
+			return 0, e
+		}
+		if n != len(b) || !validTag(s.key, b) || binary.BigEndian.Uint64(b[32:]) != seq || b[40] != kind+1 {
+			return 0, errFrame
+		}
+		return time.Since(start), nil
+	}
+	if s.challenge == "" {
+		b := make([]byte, 72)
+		if _, e := exchange(b, 1); e != nil {
+			return sample, e
+		}
+		if _, e := exchange(b, 3); e != nil {
+			return sample, e
+		}
+		s.challenge = "verified"
+	}
+	size := r.Size
+	if size == 0 {
+		size = 1200
+	}
+	if size < 72 || size > 1500 {
+		return sample, errFrame
+	}
+	var times []time.Duration
+	var received []uint64
+	var sent uint64
+	cost := uint64(size * 2)
+	count := min(r.Bytes/cost, 6000)
+	if count == 0 {
+		return sample, fmt.Errorf("UDP budget too small")
+	}
+	start := time.Now()
+	for _, pct := range []uint64{10, 25, 50, 75, 90, 100} {
+		step := max(uint64(1), count/6)
+		delay, e := Estimate(cost, max(1, r.Rate*pct/100))
+		if e != nil {
+			return sample, e
+		}
+		for range step {
+			if sent >= count {
+				break
+			}
+			if e = sleep(ctx, delay); e != nil {
+				return sample, e
+			}
+			if s.budget.Take(cost) != cost {
+				return sample, fmt.Errorf("budget exhausted")
+			}
+			sent++
+			d, e := exchange(make([]byte, size), 5)
+			if e == nil {
+				received = append(received, sent)
+				times = append(times, d)
+				sample.Bytes += uint64(size)
+			}
+		}
+		if sent-uint64(len(received)) > sent/20 {
+			break
+		}
+	}
+	sample.Loss = Loss(received, sent)
+	sample.RTT = Statistics(times, int(sent))
+	sample.Duration = time.Since(start)
+	sample.BPS = Goodput(sample.Bytes, sample.Duration)
+	sample.Status = "complete"
+	if len(received) == 0 {
+		return sample, fmt.Errorf("no UDP replies")
+	}
+	return sample, nil
+}

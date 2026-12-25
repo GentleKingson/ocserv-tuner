@@ -1,0 +1,134 @@
+package benchmark
+
+import (
+	"math"
+	"slices"
+	"time"
+)
+
+type Summary struct {
+	Samples                                              []Sample
+	Complete                                             bool
+	Outer, Engine, Device, Target, Path, Direction, Load string
+	Flows, Size                                          int
+	Budget                                               uint64
+	Duration                                             time.Duration
+	BPS, P95, Loaded, Jitter, Loss, CPU, Spread          float64
+	ExpectedDTLS                                         bool
+}
+type Comparison struct {
+	ID, Transaction, Mode, Verdict, Reason string
+	Before, After                          Summary
+	ThroughputPercent, LossPercent         *float64
+	LossPoints                             float64
+}
+
+func median(x []float64) float64 {
+	if len(x) == 0 {
+		return 0
+	}
+	v := slices.Sorted(slices.Values(x))
+	return (v[len(v)/2] + v[(len(v)-1)/2]) / 2
+}
+func Summarize(samples []Sample) Summary {
+	s := Summary{Samples: samples, Complete: len(samples) > 0, Engine: "native"}
+	var rates, tail, loss, cpu, jitter, loaded []float64
+	for _, v := range samples {
+		r := v.Round
+		if v.Status != "complete" || v.Duration <= 0 {
+			s.Complete = false
+		}
+		s.Outer = r.Outer
+		s.Device = r.Device
+		s.Target = r.Target
+		s.Path = r.Path
+		s.Direction = r.Direction
+		s.Flows = r.Flows
+		s.Size = r.Size
+		s.Budget += r.Bytes
+		s.Duration += r.Duration
+		if v.BPS > 0 && r.Direction != "udp" {
+			rates = append(rates, v.BPS)
+		}
+		if v.RTT.Count >= 20 {
+			tail = append(tail, v.RTT.P95)
+			jitter = append(jitter, v.RTT.Jitter)
+		}
+		if v.Loss.Sent > 0 {
+			loss = append(loss, 100*float64(v.Loss.Lost)/float64(v.Loss.Sent))
+		}
+		if v.CPU > 0 {
+			cpu = append(cpu, v.CPU)
+		}
+		if v.Loaded.Count >= 20 {
+			loaded = append(loaded, v.Loaded.P50-v.RTT.P50)
+		}
+	}
+	s.BPS = median(rates)
+	s.P95 = median(tail)
+	s.Jitter = median(jitter)
+	s.CPU = median(cpu)
+	s.Loss = median(loss)
+	s.Loaded = median(loaded)
+	for i, v := range rates {
+		rates[i] = math.Abs(v - s.BPS)
+	}
+	s.Spread = median(rates)
+	return s
+}
+func Compare(a, b Summary, mode string) Comparison {
+	c := Comparison{Before: a, After: b, Mode: mode, Verdict: "Inconclusive", Reason: "missing or incompatible samples"}
+	if !a.Complete || !b.Complete || a.Device != b.Device || a.Target != b.Target || a.Path != b.Path || a.Engine != b.Engine || a.Direction != b.Direction || a.Flows != b.Flows || a.Size != b.Size || a.Budget != b.Budget || a.Duration != b.Duration || a.Load != b.Load || len(a.Samples) != len(b.Samples) {
+		return c
+	}
+	for i, x := range a.Samples {
+		y := b.Samples[i]
+		r := x.Round
+		r.Outer = y.Round.Outer
+		if r != y.Round || x.Status != y.Status {
+			return c
+		}
+	}
+	if a.Outer != b.Outer && !(b.ExpectedDTLS && a.Outer == "TLS" && b.Outer == "DTLS") {
+		return c
+	}
+	if a.BPS > 0 {
+		v := (b.BPS - a.BPS) * 100 / a.BPS
+		c.ThroughputPercent = &v
+	}
+	c.LossPoints = b.Loss - a.Loss
+	if a.BPS == 0 && a.P95 == 0 && a.Loss == 0 && a.Loaded == 0 {
+		return c
+	}
+	good, bad, cost := false, false, false
+	check := func(delta, threshold float64, primary bool) {
+		if delta > 0 && delta >= threshold && primary {
+			good = true
+		}
+		if delta < 0 && -delta >= threshold {
+			cost = true
+			if primary {
+				bad = true
+			}
+		}
+	}
+	balanced := mode == "balanced" || mode == "auto"
+	check(b.BPS-a.BPS, max(.05*a.BPS, a.Spread+b.Spread), balanced || mode == "throughput")
+	check(a.Loaded-b.Loaded, max(5, .1*a.Loaded), balanced || mode == "latency")
+	check(a.P95-b.P95, .1*a.P95, mode == "latency")
+	check(a.Jitter-b.Jitter, .15*a.Jitter, mode == "latency")
+	check(-c.LossPoints, .2, balanced || mode == "stability")
+	check(a.CPU-b.CPU, 5, false)
+	c.Reason = ""
+	switch {
+	case good && cost:
+		c.Verdict = "Trade-off"
+	case bad:
+		c.Verdict = "Regressed"
+	case good:
+		c.Verdict = "Improved"
+	default:
+		c.Verdict = "Unchanged"
+	}
+	return c
+}

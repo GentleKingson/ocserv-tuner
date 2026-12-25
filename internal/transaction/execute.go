@@ -28,6 +28,7 @@ type Runtime struct {
 }
 
 type Options struct {
+	Verify                                                            func(context.Context) error
 	Authorized, AllowRestart, AutoConfirm, Temporary, AlternateAccess bool
 	Timeout, Verification                                             time.Duration
 }
@@ -202,6 +203,20 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 		}
 		if e := s.health(ctx, id, p, false, o.AutoConfirm); e != nil {
 			return e
+		}
+		if o.Verify != nil {
+			current, e := s.Status(id)
+			if e != nil {
+				return e
+			}
+			child, cancel := context.WithTimeout(ctx, current.Deadline-monotonic())
+			defer cancel()
+			if e = o.Verify(child); e != nil {
+				return e
+			}
+			if e = s.health(ctx, id, p, false, o.AutoConfirm); e != nil {
+				return e
+			}
 		}
 		return s.arm(ctx, id, AwaitingConfirm, o.Timeout)
 	})

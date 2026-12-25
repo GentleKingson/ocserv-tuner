@@ -87,6 +87,12 @@ type Connection struct {
 }
 
 type Path struct {
+	Device      string `json:"device,omitempty"`
+	Index       int    `json:"index,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Destination string `json:"destination,omitempty"`
+	Outer       string `json:"outer,omitempty"`
+
 	Name    string                         `json:"name"`
 	Metrics map[string]Measurement[uint64] `json:"metrics"`
 }

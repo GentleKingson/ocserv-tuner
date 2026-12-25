@@ -1,0 +1,68 @@
+package benchmark
+
+import (
+	"context"
+	"encoding/json"
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
+	"net/netip"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func parseIPerf(b []byte) (Sample, error) {
+	var x struct {
+		Error string
+		End   struct {
+			Received struct {
+				Bytes   uint64
+				Seconds float64
+			} `json:"sum_received"`
+		}
+	}
+	if json.Unmarshal(b, &x) != nil || x.Error != "" {
+		return Sample{}, errFrame
+	}
+	v := x.End.Received
+	if v.Bytes == 0 || v.Seconds <= 0 || v.Seconds > 1800 {
+		return Sample{}, errFrame
+	}
+	d := time.Duration(v.Seconds * 1e9)
+	return Sample{Status: "complete", Duration: d, Bytes: v.Bytes, BPS: Goodput(v.Bytes, d)}, nil
+}
+func IPerf(ctx context.Context, r Round) (Sample, error) {
+	skip := Sample{Round: r, Status: "skipped", Reason: "requires isolated endpoint and enforceable limits"}
+	if !r.Controlled || runtime.GOOS == "windows" || r.Bytes < 1024 || r.Bytes > 1<<40 || r.Duration <= 0 || r.Direction != "download" && r.Direction != "upload" {
+		return skip, nil
+	}
+	addr, e := netip.ParseAddrPort(r.Target)
+	if e != nil {
+		return skip, e
+	}
+	help, e := system.Exec(ctx, "iperf3", "--help")
+	if e != nil {
+		return skip, ctx.Err()
+	}
+	for _, flag := range []string{"--bytes", "--json", "--reverse", "--length"} {
+		if !strings.Contains(string(help), flag) {
+			return skip, nil
+		}
+	}
+	args := []string{"-c", addr.Addr().String(), "-p", strconv.Itoa(int(addr.Port())), "-J", "-l", "1024", "-n", strconv.FormatUint(r.Bytes/1024*1024, 10)}
+	if r.Direction == "download" {
+		args = append(args, "-R")
+	}
+	child, cancel := context.WithTimeout(ctx, r.Duration)
+	defer cancel()
+	b, e := system.Exec(child, "iperf3", args...)
+	if e != nil {
+		return skip, e
+	}
+	sample, e := parseIPerf(b)
+	if e != nil || sample.Bytes > r.Bytes {
+		return skip, errFrame
+	}
+	sample.Round = r
+	return sample, nil
+}

@@ -1,0 +1,248 @@
+package benchmark
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+)
+
+type Round struct {
+	Number, Flows, Size                           int
+	Bytes, Rate                                   uint64
+	Direction, Target, Device, Path, Outer, Probe string
+	Duration                                      time.Duration
+	Controlled, Keepalive                         bool
+}
+type Sample struct {
+	Round                   Round
+	Bytes                   uint64
+	Duration, Warmup        time.Duration
+	BPS                     float64
+	RTT, Loaded, Connect    Latency
+	Loss                    PacketLoss
+	Status, Reason          string
+	CPU                     float64
+	ExactPMTU, NATConfirmed bool
+}
+
+func (s *Session) handle(c net.Conn, f frame) {
+	if f.Kind != "data" || f.Round < 1 || f.Round > s.Profile.Rounds || f.Flows < 1 || f.Flows > s.Profile.Flows || f.Bytes == 0 || f.Bytes > s.Profile.Bytes || f.Direction != "upload" && f.Direction != "download" || s.Profile.Direction != "both" && s.Profile.Direction != f.Direction {
+		return
+	}
+	if s.budget.Take(f.Bytes) != f.Bytes {
+		return
+	}
+	if writeFrame(c, frame{Kind: "start", Seq: f.Seq}) != nil {
+		return
+	}
+	if f.Direction == "download" {
+		var goByte [1]byte
+		if _, e := io.ReadFull(c, goByte[:]); e != nil {
+			return
+		}
+		send(s.ctx, c, f.Bytes, s.Profile.Rate, uint64(f.Flows))
+		return
+	}
+	n, e := io.CopyN(io.Discard, c, int64(f.Bytes))
+	if e == nil {
+		writeFrame(c, frame{Kind: "received", Bytes: uint64(n), Seq: f.Seq})
+	}
+}
+func sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+func send(ctx context.Context, c net.Conn, n, rate, flows uint64) error {
+	block := make([]byte, 32768)
+	start := time.Now()
+	for written := uint64(0); written < n; {
+		size := min(n-written, uint64(len(block)))
+		if rate > 0 {
+			d, e := Estimate(written+size, max(1, rate/flows))
+			if e != nil {
+				return e
+			}
+			if e = sleep(ctx, d-time.Since(start)); e != nil {
+				return e
+			}
+		}
+		m, e := c.Write(block[:size])
+		if e != nil {
+			return e
+		}
+		written += uint64(m)
+	}
+	return nil
+}
+func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, ready chan<- error) (uint64, time.Duration, error) {
+	begin := time.Now()
+	conn, e := (&tls.Dialer{Config: s.config}).DialContext(ctx, "tcp", s.address)
+	if e != nil {
+		ready <- e
+		return 0, 0, e
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	conn.SetDeadline(deadline)
+	if e = writeFrame(conn, f); e == nil {
+		var reply frame
+		reply, e = readFrame(conn)
+		if e == nil && (reply.Kind != "start" || reply.Seq != f.Seq) {
+			e = errFrame
+		}
+	}
+	warm := time.Since(begin)
+	ready <- e
+	if e != nil {
+		return 0, warm, e
+	}
+	select {
+	case <-start:
+	case <-ctx.Done():
+		return 0, warm, ctx.Err()
+	}
+	if f.Direction == "download" {
+		if _, e := conn.Write([]byte{1}); e != nil {
+			return 0, warm, e
+		}
+		n, e := io.CopyN(io.Discard, conn, int64(f.Bytes))
+		return uint64(n), warm, e
+	}
+	if e = send(ctx, conn, f.Bytes, s.Profile.Rate, uint64(f.Flows)); e != nil {
+		return 0, warm, e
+	}
+	reply, e := readFrame(conn)
+	if e != nil || reply.Kind != "received" || reply.Seq != f.Seq || reply.Bytes != f.Bytes {
+		return 0, warm, errFrame
+	}
+	return reply.Bytes, warm, nil
+}
+func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
+	sample := Sample{Round: r, Status: "invalid"}
+	if s.control == nil || r.Number < 1 || r.Number > s.Profile.Rounds || r.Flows != 1 && r.Flows != 4 && r.Flows != 8 || r.Flows > s.Profile.Flows || r.Bytes < uint64(r.Flows) || r.Bytes > s.Profile.Bytes {
+		return sample, errFrame
+	}
+	ctx, cancel := context.WithDeadline(parent, s.budget.until)
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	if e := ctx.Err(); e != nil {
+		return sample, e
+	}
+	dst := netip.MustParseAddrPort(s.address).Addr()
+	path, e := system.Route(ctx, dst)
+	if e != nil {
+		return sample, e
+	}
+	if !dst.IsLoopback() && system.VerifyPath(path, r.Device) != nil {
+		return sample, fmt.Errorf("route not authorized")
+	}
+	if r.Direction == "udp" {
+		return s.datagrams(ctx, r)
+	}
+	if r.Direction != "upload" && r.Direction != "download" && r.Direction != "both" || s.Profile.Direction != "both" && s.Profile.Direction != r.Direction {
+		return sample, errFrame
+	}
+	if s.budget.Take(r.Bytes) != r.Bytes {
+		return sample, fmt.Errorf("budget exhausted")
+	}
+	count := r.Flows
+	if r.Direction == "both" {
+		count *= 2
+	}
+	ready := make(chan error, count)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	type result struct {
+		n    uint64
+		warm time.Duration
+		err  error
+	}
+	results := make([]result, count)
+	for i := range count {
+		direction := r.Direction
+		if direction == "both" {
+			direction = []string{"upload", "download"}[i%2]
+		}
+		n := r.Bytes / uint64(count)
+		if uint64(i) < r.Bytes%uint64(count) {
+			n++
+		}
+		f := frame{Kind: "data", Token: s.key, ID: s.cred.ID, Seq: s.seq.Add(1), Round: r.Number, Flows: r.Flows, Bytes: n, Direction: direction}
+		wg.Go(func() {
+			a, b, e := s.stream(ctx, f, start, ready)
+			results[i] = result{a, b, e}
+			if e != nil {
+				cancel()
+			}
+		})
+	}
+	for range count {
+		if <-ready != nil {
+			cancel()
+		}
+	}
+	begin := time.Now()
+	close(start)
+	wg.Wait()
+	sample.Duration = time.Since(begin)
+	for _, res := range results {
+		if res.err != nil {
+			return sample, res.err
+		}
+		sample.Bytes += res.n
+		sample.Warmup = max(sample.Warmup, res.warm)
+	}
+	after, e := system.Route(ctx, dst)
+	if e != nil || !path.SameRoute(after) {
+		return sample, fmt.Errorf("path changed")
+	}
+	sample.BPS = Goodput(sample.Bytes, sample.Duration)
+	sample.Status = "complete"
+	return sample, nil
+}
+func (s *Session) Echo(ctx context.Context, count int, interval time.Duration) (Latency, error) {
+	var times []time.Duration
+	for i := range count {
+		if i > 0 {
+			if e := sleep(ctx, interval); e != nil {
+				return Statistics(times, i), e
+			}
+		}
+		seq := s.pings.Add(1)
+		begin := time.Now()
+		s.control.SetDeadline(minTime(s.budget.until, begin.Add(3*time.Second)))
+		if e := writeFrame(s.control, frame{Kind: "ping", ID: s.cred.ID, Seq: seq}); e != nil {
+			return Statistics(times, i+1), e
+		}
+		f, e := readFrame(s.control)
+		if e != nil || f.Seq != seq || f.Kind != "ping" {
+			return Statistics(times, i+1), errFrame
+		}
+		times = append(times, time.Since(begin))
+	}
+	return Statistics(times, count), nil
+}
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}

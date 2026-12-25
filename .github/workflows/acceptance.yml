@@ -1,0 +1,66 @@
+name: VPN acceptance
+on:
+  workflow_dispatch:
+    inputs:
+      distribution:
+        type: choice
+        description: Linux x64 guest
+        options: [trixie, bookworm, jammy, noble, resolute, all]
+        default: trixie
+      release:
+        description: ocserv-pkg tag or latest
+        type: string
+        default: latest
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      systems: ${{ steps.inputs.outputs.systems }}
+      tag: ${{ steps.inputs.outputs.tag }}
+    steps:
+      - id: inputs
+        env:
+          DIST: ${{ inputs.distribution }}
+          TAG: ${{ inputs.release }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          systems='["bookworm","trixie","jammy","noble","resolute"]'
+          if [[ "$DIST" != all ]]; then
+            [[ $DIST =~ ^(trixie|bookworm|jammy|noble|resolute)$ ]]
+            systems="[\"$DIST\"]"
+          fi
+          if [[ $TAG == latest ]]; then TAG=$(gh release view -R GentleKingson/ocserv-pkg --json tagName -q .tagName); fi
+          [[ $TAG =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[1-9][0-9]*)?$ ]]
+          echo "systems=$systems" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+  vm:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        dist: ${{ fromJSON(needs.plan.outputs.systems) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 135
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: QEMU and network namespace acceptance
+        env:
+          DIST: ${{ matrix.dist }}
+          RELEASE: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: make acceptance
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ matrix.dist }}
+          path: results/
+          retention-days: 7

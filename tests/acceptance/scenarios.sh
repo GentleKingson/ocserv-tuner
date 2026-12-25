@@ -1,0 +1,104 @@
+#!/bin/bash
+# Sourced by vm.sh, running in a private temporary directory.
+tuner=/usr/local/sbin/ocserv-tuner
+client_bin=$out/../build/ocserv-tuner-client-linux-amd64
+server_bin=$out/../build/ocserv-tuner
+echo "$current" | sha256sum | cut -d' ' -f1 > "$out/boot.before"
+probe_session() {
+    local ip=$1 iface=$2 path=$3 label=$4 endpoint pid
+    local opts=()
+    if [[ $path == A ]]; then opts+=(--direct); fi
+    remote "$tuner" benchmark serve --path "$path" --bind "$ip" --credential-file /run/test-pair --yes --json "${opts[@]}" >"$label.server" 2>"$label.endpoint" &
+    pid=$!
+    for _ in {1..60}; do
+        if grep -q '^Listening ' "$label.endpoint"; then break; fi
+        kill -0 "$pid" || { cat "$label.endpoint"; return 1; }
+        sleep 1
+    done
+    endpoint=$(awk '/^Listening /{print $2}' "$label.endpoint")
+    [[ $endpoint == "$ip":* ]]
+    umask 077
+    remote cat /run/test-pair >pair
+    client c1 "$client_bin" connect "$endpoint" --credential-file pair --interface "$iface" --samples 5 --yes "${opts[@]}" > "$label.client"
+    wait "$pid"
+    python3 - "$label.client" "$label.server" <<'PY'
+import json,sys
+a,b=[json.load(open(x)) for x in sys.argv[1:]]
+if not a["Complete"] or a["BPS"] <= 0 or b["data"]["Before"]["BPS"]!=a["BPS"]:
+    sys.exit("missing goodput evidence")
+PY
+    passed "$path"
+}
+phase paths
+start c1 dtls
+ip -n c1 route get 192.0.2.1 | grep 'dev eth0'
+ip -n c1 route get 10.78.0.1 | grep 'dev tun0'
+ip -n c1 route get 198.51.100.2 | grep 'dev tun0'
+probe_session 192.0.2.1 eth0 A direct
+probe_session 10.78.0.1 tun0 B baseline
+client c1 "$server_bin" benchmark --path C --interface tun0 --target 198.51.100.2:80 --yes --json >client-target
+passed C
+remote "$tuner" benchmark --path D --target 198.51.100.2:80 --yes --json >server-target
+passed D
+remote true
+passed SSH
+phase conditions
+wan=$(remote cat /run/test-wan)
+[[ $wan =~ ^[a-zA-Z0-9_.-]+$ ]]
+remote tc -j qdisc show dev "$wan" > "$out/queues.json"
+for scenario in low normal regional long weak severe asymmetric; do
+    case $scenario in
+        low) effect="delay 1ms" ;;
+        normal) effect="delay 10ms" ;;
+        regional) effect="delay 45ms" ;;
+        long) effect="delay 120ms" ;;
+        weak) effect="delay 60ms 10ms loss 1%" ;;
+        severe) effect="delay 100ms 20ms loss 3%" ;;
+        asymmetric) effect="delay 15ms rate 5mbit" ;;
+    esac
+    # Only the isolated client egress, never the runner management interface.
+    ip netns exec c1 tc qdisc replace dev eth0 root netem $effect
+    client c1 ping -c 8 -i 0.2 -W 3 "$dest" > "$out/$scenario.log"
+    ip netns exec c1 tc qdisc del dev eth0 root
+    passed "$scenario"
+done
+apply_dpd() {
+    local value=$1 timeout=$2 rc=0
+    remote "$tuner" apply --quick --module ocserv --service ocserv.service --set "dpd=$value" --rollback-timeout "$timeout" --yes --alternate-access --json >transaction || rc=$?
+    if [[ $rc != 16 ]]; then cat transaction; return 1; fi
+    remote grep -Fx "'dpd = $value'" /etc/ocserv/ocserv.conf
+}
+phase timeout
+apply_dpd 60 12s
+for _ in {1..60}; do
+    if remote grep -Fx "'dpd = 90'" /etc/ocserv/ocserv.conf; then break; fi
+    sleep 1
+done
+remote grep -Fx "'dpd = 90'" /etc/ocserv/ocserv.conf
+passed TIMEOUT
+phase reboot
+stop c1
+apply_dpd 45 120s
+remote systemctl reboot || [[ $? == 255 ]]
+ready "$current"
+echo "$current" | sha256sum | cut -d' ' -f1 > "$out/boot.after"
+guest boot
+wait_service
+remote grep -Fx "'dpd = 90'" /etc/ocserv/ocserv.conf
+passed BOOT-RESTORE
+phase commit
+start c1 dtls
+apply_dpd 60 120s
+probe_session 10.78.0.1 tun0 B after
+remote "$tuner" confirm --json >commit
+id=$(python3 -c 'import json; print(json.load(open("commit"))["data"]["id"])')
+[[ $id =~ ^tx-[a-z0-9]+$ ]]
+remote "$tuner" recover --timer "$id" --generation 3
+remote grep -Fx "'dpd = 60'" /etc/ocserv/ocserv.conf
+passed COMMIT
+stop c1
+start c1 tcp
+online c1
+stop c1
+passed RECONNECT
+phase verify

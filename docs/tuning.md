@@ -24,3 +24,7 @@ go run ./cmd/ocserv-tuner plan --replay internal/system/testdata/tuning.json --m
 ```
 
 此样本将 dpd 从 90 秒调整到 30 秒，只展示计划。真实 apply 拒绝回放输入。计时器、开机恢复与服务保护须在 Linux 来宾中另行验证。
+
+## 隔离验收
+
+GitHub Actions 的 VPN acceptance 仅手动触发。默认选择 trixie 和最新正式 ocserv-pkg，按需选择五种系统或 all。每个 job 使用一个 x64 QEMU 来宾，OpenConnect 在网络命名空间内运行。结果见 evidence 归档。镜像校验或来宾启动失败按基础设施错误处理。共享 Runner 的速率仅供排查，规则校准须另行核对。参见[测速说明](benchmark.md)。
