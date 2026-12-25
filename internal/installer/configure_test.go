@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -27,5 +28,24 @@ func TestRenderVPN(t *testing.T) {
 	d.DNS += "\nauth = pam"
 	if _, e = render(nil, d); e == nil {
 		t.Fatal("invalid DNS")
+	}
+}
+
+func TestDelayedSockets(t *testing.T) {
+	calls := 0
+	run := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, nil
+		}
+		return []byte("users:((\"ocserv-main\",pid=87))"), nil
+	}
+	if e := waitListeners(t.Context(), 443, run); e != nil || calls != 3 {
+		t.Fatal(e, calls)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if e := waitListeners(ctx, 443, run); e == nil {
+		t.Fatal("ignored cancellation")
 	}
 }

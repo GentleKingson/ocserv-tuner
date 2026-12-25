@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Readiness struct {
@@ -55,12 +56,35 @@ func certificate(d Draft) error {
 	_, e = pair.Leaf.Verify(opts)
 	return e
 }
-func listeners(ctx context.Context, port int) error {
-	for _, protocol := range []string{"-t", "-u"} {
-		b, e := system.Exec(ctx, "ss", "-H", "-lnp", protocol, "sport", "=", ":"+strconv.Itoa(port))
-		if e != nil || !strings.Contains(string(b), "ocserv") {
-			return fmt.Errorf("ocserv listener missing: %s %d", protocol, port)
+
+// A successful systemd start may precede ocserv binding its sockets.
+func waitListeners(ctx context.Context, port int, run system.Command) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
+		missing := ""
+		for _, protocol := range []string{"-t", "-u"} {
+			b, e := run(ctx, "ss", "-H", "-lnp", protocol, "sport", "=", ":"+strconv.Itoa(port))
+			if e != nil {
+				return fmt.Errorf("inspect %s listener: %w", protocol, e)
+			}
+			if !strings.Contains(string(b), "ocserv") {
+				missing = protocol
+				break
+			}
+		}
+		if missing == "" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("ocserv listener missing: %s %d: %w", missing, port, ctx.Err())
+		case <-ticker.C:
 		}
 	}
-	return nil
 }

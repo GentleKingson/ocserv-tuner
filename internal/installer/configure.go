@@ -176,7 +176,7 @@ func Configure(ctx context.Context, d Draft) (Readiness, error) {
 			if e = ctl(ctx, "start", "ocserv.service"); e != nil {
 				return e
 			}
-			if e = listeners(ctx, d.Port); e != nil {
+			if e = waitListeners(ctx, d.Port, system.Exec); e != nil {
 				return e
 			}
 		}

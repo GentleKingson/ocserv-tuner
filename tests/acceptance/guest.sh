@@ -105,7 +105,11 @@ UNIT
         ./ocserv-tuner install --resume --yes --json --domain 192.0.2.1 \
             --cert /etc/ocserv/vpn.crt --key /etc/ocserv/vpn.key --ca /etc/ocserv/vpn.crt \
             --pool 10.77.0.0/24 --dns 198.51.100.2 --routes 198.51.100.0/24 \
-            --auth plain --start | grep -F NETWORK_PENDING
+            --auth plain --start | grep -F NETWORK_PENDING || {
+                systemctl show ocserv.service -p ActiveState,SubState,Result,MainPID
+                ss -H -lnptu 'sport = :443'
+                exit 1
+            }
         sha256sum -c accounts
         systemctl is-active ocserv
         systemctl stop ocserv
