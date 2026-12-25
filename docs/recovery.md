@@ -40,8 +40,8 @@ ocserv-tuner rollback
 
 ## 包操作与恢复
 
-安装维护与调优共用互斥锁。包管理器中断后先检查 dpkg、APT 子进程和锁，确认操作已结束再运行 dpkg --audit。保留 /var/lib/ocserv-tuner/installation 下的 pending.json、apt.log、previous.conf、previous.json 和 previous-source.json。核对 ocserv.service 是否仍被本次安装临时屏蔽。不要删除 APT 锁或直接替换包管理的二进制。
+安装维护与调优共用互斥锁。包管理器中断后先检查 dpkg、APT 子进程和锁，确认操作已结束再运行 dpkg --audit。保留 /var/lib/ocserv-tuner/installation 下的 pending.json、apt.log、previous.conf、previous.json 和 previous-source.json。核对 ocserv.service 是否仍被本次安装临时屏蔽。不要删除 APT 锁或直接替换包管理的二进制。pending.json 存在时，工具拒绝后续调优和维护。人工核实包状态、配置、来源与服务，排除残留操作后，将该文件改名归档再继续。
 
 upgrade --restore --dry-run 预演旧包恢复。仅在可信旧包仍有缓存、所需依赖已安装且配置可用时，才执行 upgrade --restore --yes --allow-restart。降级保留现有 conffile，手工对照 previous.conf 和 .dpkg-dist。没有可信旧包时检查配置备份并选择兼容包。维护脚本和其他依赖的变化需要单独核实。
 
-uninstall --restore --yes 会尝试恢复调优基线。先核实备用管理通道。出现待确认事务时，验证服务并 confirm 后重新运行卸载。保留队列时使用 --retain-components 保留程序和单元。工具自更新前的副本位于 /usr/local/sbin/ocserv-tuner.previous，手工恢复前检查版本及文件权限。
+uninstall --restore --alternate-access --yes 会尝试恢复调优基线。先核实备用管理通道。出现待确认事务时，验证服务并 confirm 后重新运行卸载。保留队列时使用 --retain-components 保留程序和单元。工具自更新前的副本位于 /usr/local/sbin/ocserv-tuner.previous，手工恢复前检查版本及文件权限。

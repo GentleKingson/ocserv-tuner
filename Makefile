@@ -1,4 +1,4 @@
-VERSION ?= v0.1.0
+VERSION ?= dev
 LDFLAGS = -X github.com/GentleKingson/ocserv-tuner/internal/report.Version=$(VERSION) -X github.com/GentleKingson/ocserv-tuner/internal/installer.TrustedKey=$(PUBLIC_KEY_DER)
 .PHONY: build test check
 build:
@@ -25,5 +25,6 @@ acceptance: build
 	DIST="$(DIST)" RELEASE="$(RELEASE)" bash tests/acceptance/test.sh
 
 .PHONY: dist
+dist: VERSION = v0.1.0
 dist: build clients
 	go run ./cmd/dist "$(VERSION)"

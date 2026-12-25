@@ -67,6 +67,11 @@ func execute(ctx context.Context, p PackagePlan) (err error) {
 		_, e = apt(ctx, r, false)
 		return e
 	}
+	if r.Downgrade {
+		if e = recoveryCheck(ctx, Record{Version: r.Artifact.Version, File: r.File, SHA256: r.Artifact.SHA256}, Config); e != nil {
+			return e
+		}
+	}
 	if !fresh {
 		if len(current.Affected) != 1 || current.Affected[0].Config != Config {
 			return fmt.Errorf("shared or custom instance requires manual maintenance")

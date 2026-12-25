@@ -60,6 +60,9 @@ func monotonic() time.Duration {
 func (s *Store) Claim(kind string) (ID, error) {
 	id := NewID("tx")
 	e := withLock(s.lockPath, false, func() error {
+		if e := s.packageReady(); e != nil {
+			return e
+		}
 		if current, e := s.Active(); e != nil {
 			return e
 		} else if current.ID != "" {

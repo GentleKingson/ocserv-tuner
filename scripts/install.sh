@@ -9,7 +9,7 @@ pub=$(realpath "$pub")
 dest=/usr/local/sbin/ocserv-tuner
 if [[ -e $dest || -L $dest ]]; then echo "Use ocserv-tuner update for existing installations" >&2; exit 1; fi
 for tool in openssl curl tar sha256sum; do command -v "$tool" >/dev/null; done
-openssl pkey -pubin -in "$pub" -noout -text | grep -qi ED25519
+openssl pkey -pubin -in "$pub" -noout -text | grep -i ED25519 >/dev/null
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -61,7 +63,7 @@ func Previous(ctx context.Context, v Inventory) (UpgradePlan, error) {
 	if _, e = system.Exec(ctx, "dpkg", "--compare-versions", rec.Version, "lt", v.Installed); e != nil {
 		return p, fmt.Errorf("not an older version")
 	}
-	if _, e = system.Exec(ctx, "ocserv", "--test-config", "--config", Root+"/previous.conf"); e != nil {
+	if e = recoveryCheck(ctx, rec, Config); e != nil {
 		return p, e
 	}
 	r := Request{Artifact: Artifact{Version: rec.Version, SHA256: rec.SHA256, Channel: rec.Channel}, File: rec.File, Offline: true, AllowRestart: true, Downgrade: true}
@@ -85,8 +87,39 @@ func UpgradeStatus(ctx context.Context) (any, error) {
 	if dist != nil && !os.IsNotExist(dist) {
 		return nil, dist
 	}
+	pid, err := property(ctx, "MainPID")
+	n, parseErr := strconv.Atoi(pid)
+	same := false
+	if err == nil && parseErr == nil && n > 0 {
+		proc, pe := os.Stat("/proc/" + pid + "/exe")
+		disk, de := os.Stat("/usr/sbin/ocserv")
+		same = pe == nil && de == nil && os.SameFile(proc, disk)
+	}
 	return struct {
 		Inventory                       Inventory
 		CandidateConfig, RestartPending bool
-	}{v, dist == nil, len(v.Affected) > 0 && v.Affected[0].Active && (v.Running == "unknown" || !strings.HasPrefix(v.Installed, v.Running+"-"))}, nil
+	}{v, dist == nil, restartPending(v, same)}, nil
+}
+
+func restartPending(v Inventory, same bool) bool {
+	return len(v.Affected) > 0 && v.Affected[0].Active && (!same || v.Running == "unknown" || !strings.HasPrefix(v.Installed, v.Running+"-"))
+}
+
+func recoveryCheck(ctx context.Context, rec Record, config string) error {
+	if e := Verify(ctx, Artifact{Version: rec.Version, SHA256: rec.SHA256}, rec.File); e != nil {
+		return e
+	}
+	temp, e := os.MkdirTemp(Root, "check-")
+	if e != nil {
+		return e
+	}
+	defer os.RemoveAll(temp)
+	if _, e = system.Exec(ctx, "dpkg-deb", "-x", rec.File, temp); e != nil {
+		return e
+	}
+	exe := filepath.Join(temp, "usr/sbin/ocserv")
+	if _, e = system.Exec(ctx, exe, "--test-config", "--config", config); e != nil {
+		return fmt.Errorf("old binary cannot validate retained config: %w", e)
+	}
+	return nil
 }

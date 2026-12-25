@@ -28,19 +28,8 @@ table ip acceptance {
 RULES
 }
 configure() {
-    sed -E -i '/^(dpd|dns|route|ipv4-network|server-cert|server-key|ca-cert) =/d' "$conf"
-    cat >>"$conf" <<'CONFIG'
-
-dpd = 90
-server-cert = /etc/ocserv/test.crt
-server-key = /etc/ocserv/test.key
-ca-cert = /etc/ocserv/test.crt
-ipv4-network = 10.77.0.0
-dns = 198.51.100.2
-route = 198.51.100.0/255.255.255.0
-CONFIG
-    # Avoid accumulating empty lines on repeated application.
-    sed -i '/^$/d' "$conf"
+    sed -E -i '/^dpd =/d' "$conf"
+    echo "dpd = 90" >> "$conf"
     ocserv --test-config --config "$conf"
 }
 case $1 in
@@ -109,9 +98,17 @@ UNIT
         ;;
     setup)
         network
-        install -m 600 test.key /etc/ocserv/
-        install -m 644 test.crt /etc/ocserv/
+        install -m 600 test.key /etc/ocserv/vpn.key
+        install -m 644 test.crt /etc/ocserv/vpn.crt
         install -m 600 passwd /etc/ocserv/
+        sha256sum /etc/ocserv/passwd >accounts
+        ./ocserv-tuner install --resume --yes --json --domain 192.0.2.1 \
+            --cert /etc/ocserv/vpn.crt --key /etc/ocserv/vpn.key --ca /etc/ocserv/vpn.crt \
+            --pool 10.77.0.0/24 --dns 198.51.100.2 --routes 198.51.100.0/24 \
+            --auth plain --start | grep -F NETWORK_PENDING
+        sha256sum -c accounts
+        systemctl is-active ocserv
+        systemctl stop ocserv
         configure
         sha256sum "$conf" >configured
         configure

@@ -13,6 +13,20 @@ import (
 const DraftPath = Root + "/draft.json"
 
 func SaveDraft(path string, d Draft) error {
+	if d.Digest == "" {
+		if _, err := os.Stat(path); err == nil {
+			previous, err := Resume(context.Background(), path)
+			if err != nil {
+				return err
+			}
+			if previous.Config != d.Config || previous.Version != d.Version {
+				return transaction.ErrDrift
+			}
+			d.Digest = previous.Digest
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
 	b, e := os.ReadFile(d.Config)
 	if e != nil {
 		return e

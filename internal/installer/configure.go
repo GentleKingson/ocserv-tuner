@@ -63,8 +63,12 @@ func render(raw []byte, d Draft) ([]byte, error) {
 					return nil, e
 				}
 			} else if item != "default" {
-				if _, e := netip.ParsePrefix(item); e != nil {
+				route, e := netip.ParsePrefix(item)
+				if e != nil {
 					return nil, e
+				}
+				if route.Addr().Is4() {
+					item = route.Masked().Addr().String() + "/" + net.IP(net.CIDRMask(route.Bits(), 32)).String()
 				}
 			}
 			fmt.Fprintf(&extra, "%s = %s\n", pair[0], item)

@@ -16,3 +16,12 @@ func TestPackageRecovery(t *testing.T) {
 		t.Fatal("oidc loss")
 	}
 }
+
+func TestRecoveryBeforeMutation(t *testing.T) {
+	if recoveryCheck(t.Context(), Record{}, "/nowhere") == nil {
+		t.Fatal("unchecked package")
+	}
+	if !restartPending(Inventory{Running: "1.6.0", Installed: "1.6.0-2~deb13", Affected: []Instance{{Active: true}}}, false) {
+		t.Fatal("old executable mapped")
+	}
+}

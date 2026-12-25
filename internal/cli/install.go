@@ -17,6 +17,7 @@ import (
 )
 
 type packageOptions struct {
+	alternate                                                                                                                 bool
 	d                                                                                                                         installer.Draft
 	source, file, version, to, service, lang                                                                                  string
 	offline, trust, yes, dry, resume, manage, advanced, batch, machine, allow, dependencies, check, download, restore, retain bool
@@ -30,14 +31,47 @@ func options(args []string, out io.Writer) (packageOptions, error) {
 		name string
 		p    *bool
 	}{
-		{"offline", &o.offline}, {"trust-local", &o.trust}, {"yes", &o.yes}, {"dry-run", &o.dry}, {"resume", &o.resume}, {"manage", &o.manage}, {"advanced", &o.advanced}, {"non-interactive", &o.batch}, {"json", &o.machine}, {"allow-restart", &o.allow}, {"allow-dependencies", &o.dependencies}, {"check", &o.check}, {"download-only", &o.download}, {"restore", &o.restore}, {"retain-components", &o.retain}, {"start", &o.d.Start}, {"enable", &o.d.Enable}, {"network-verified", &o.d.Verified}} {
+		{"alternate-access", &o.alternate}, {"offline", &o.offline},
+		{"trust-local", &o.trust},
+		{"yes", &o.yes},
+		{"dry-run", &o.dry},
+		{"resume", &o.resume},
+		{"manage", &o.manage},
+		{"advanced", &o.advanced},
+		{"non-interactive", &o.batch},
+		{"json", &o.machine},
+		{"allow-restart", &o.allow},
+		{"allow-dependencies", &o.dependencies},
+		{"check", &o.check},
+		{"download-only", &o.download},
+		{"restore", &o.restore},
+		{"retain-components", &o.retain},
+		{"start", &o.d.Start},
+		{"enable", &o.d.Enable},
+		{"network-verified", &o.d.Verified}} {
 		f.BoolVar(x.p, x.name, false, x.name)
 	}
 	for _, x := range []struct {
 		name string
 		p    *string
 	}{
-		{"source", &o.source}, {"file", &o.file}, {"version", &o.version}, {"to", &o.to}, {"service", &o.service}, {"lang", &o.lang}, {"domain", &o.d.Domain}, {"cert", &o.d.Cert}, {"key", &o.d.Key}, {"ca", &o.d.CA}, {"auth", &o.d.Auth}, {"account", &o.d.Account}, {"pool", &o.d.Pool}, {"ipv6", &o.d.IPv6}, {"dns", &o.d.DNS}, {"routes", &o.d.Routes}, {"exclude", &o.d.Exclude}} {
+		{"source", &o.source},
+		{"file", &o.file},
+		{"version", &o.version},
+		{"to", &o.to},
+		{"service", &o.service},
+		{"lang", &o.lang},
+		{"domain", &o.d.Domain},
+		{"cert", &o.d.Cert},
+		{"key", &o.d.Key},
+		{"ca", &o.d.CA},
+		{"auth", &o.d.Auth},
+		{"account", &o.d.Account},
+		{"pool", &o.d.Pool},
+		{"ipv6", &o.d.IPv6},
+		{"dns", &o.d.DNS},
+		{"routes", &o.d.Routes},
+		{"exclude", &o.d.Exclude}} {
 		f.StringVar(x.p, x.name, "", x.name)
 	}
 	f.IntVar(&o.d.Port, "port", 0, "TCP and UDP port")
@@ -48,12 +82,27 @@ func options(args []string, out io.Writer) (packageOptions, error) {
 	if f.NArg() != 0 {
 		return o, fmt.Errorf("unexpected arguments")
 	}
+	if o.restore && (o.check || o.download || o.retain) || o.manage && o.resume || o.check && o.download || o.download && o.dry {
+		return o, fmt.Errorf("conflicting maintenance actions")
+	}
 	return o, nil
+}
+func validAction(cmd string, o packageOptions) error {
+	if o.restore && (o.check || o.download) || o.restore && cmd != "upgrade" && cmd != "uninstall" || o.check && cmd != "upgrade" && cmd != "update" || o.download && cmd != "upgrade" || o.retain && cmd != "uninstall" || cmd != "install" && (o.manage || o.resume || o.d.Start || o.d.Enable) || o.to != "" && cmd != "migrate" {
+		return fmt.Errorf("option not supported for %s", cmd)
+	}
+	if cmd == "uninstall" && o.yes && o.restore && !o.dry && !o.alternate {
+		return fmt.Errorf("verify alternate access and pass --alternate-access")
+	}
+	return nil
 }
 func packageCommand(ctx context.Context, cmd string, args []string, in io.Reader, out, stderr io.Writer) int {
 	o, e := options(args, stderr)
 	if e == flag.ErrHelp {
 		return OK
+	}
+	if e == nil {
+		e = validAction(cmd, o)
 	}
 	var data any
 	if e == nil {
@@ -93,6 +142,9 @@ func packageCommand(ctx context.Context, cmd string, args []string, in io.Reader
 func Install(ctx context.Context, args []string) (report.Envelope, error) {
 	o, e := options(args, io.Discard)
 	if e != nil {
+		return report.Envelope{}, e
+	}
+	if e = validAction("install", o); e != nil {
 		return report.Envelope{}, e
 	}
 	data, e := install(ctx, o, os.Stdin, os.Stderr)
@@ -263,7 +315,14 @@ func install(ctx context.Context, o packageOptions, in io.Reader, out io.Writer)
 		for _, x := range []struct {
 			en, cn string
 			p      *string
-		}{{"5 Domain", "5 域名", &d.Domain}, {"Certificate", "证书", &d.Cert}, {"Private key path", "私钥路径", &d.Key}, {"6 Authentication", "6 认证", &d.Auth}, {"Account", "账户", &d.Account}, {"7 VPN pool", "7 地址池", &d.Pool}, {"DNS", "DNS", &d.DNS}, {"Routes", "路由", &d.Routes}} {
+		}{{"5 Domain", "5 域名", &d.Domain},
+			{"Certificate", "证书", &d.Cert},
+			{"Private key path", "私钥路径", &d.Key},
+			{"6 Authentication", "6 认证", &d.Auth},
+			{"Account", "账户", &d.Account},
+			{"7 VPN pool", "7 地址池", &d.Pool},
+			{"DNS", "DNS", &d.DNS},
+			{"Routes", "路由", &d.Routes}} {
 			if e = ask(x.en, x.cn, x.p); e != nil {
 				return nil, e
 			}
