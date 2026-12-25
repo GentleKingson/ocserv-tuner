@@ -1,0 +1,93 @@
+package system
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAncestorLimit(t *testing.T) {
+	root := t.TempDir()
+	put := func(path, s string) {
+		p := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("proc/meminfo", "MemAvailable: 2097152 kB\n")
+	put("proc/self/cgroup", "0::/parent/child\n")
+	put("proc/self/status", "Cpus_allowed_list: 0-2,5\n")
+	for _, g := range []string{"parent", "parent/child"} {
+		for k, v := range map[string]string{"memory.high": "max", "memory.max": "max", "memory.current": "805306368", "cpu.max": "max 100000"} {
+			put("sys/fs/cgroup/"+g+"/"+k, v)
+		}
+	}
+	put("sys/fs/cgroup/parent/cpu.max", "150000 100000")
+	for high, status := range map[string]string{"1073741824": "valid", "123": "valid", "": "failed"} {
+		put("sys/fs/cgroup/parent/memory.high", high)
+		h, err := Host(t.Context(), root)
+		if err != nil || h.Headroom.Status != status || high == "1073741824" && h.Headroom.Value != 256<<20 || high == "123" && h.Headroom.Value != 0 || h.CPUQuota.Value != 1.5 {
+			t.Fatal(h, err)
+		}
+	}
+	if Missing[uint64]("file", os.ErrPermission).Status != "unavailable" {
+		t.Fatal("denied")
+	}
+}
+
+func TestCommand(t *testing.T) {
+	if _, err := Exec(t.Context(), "false"); err == nil {
+		t.Fatal("missing exit error")
+	}
+	if _, err := Exec(t.Context(), "no-such-tuner-command"); err == nil {
+		t.Fatal("missing not found")
+	}
+	if _, err := Read(t.TempDir()); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if _, err := bounded(strings.NewReader("abc"), 2); err == nil {
+		t.Fatal("truncation")
+	}
+}
+
+func TestNamespaceRoot(t *testing.T) {
+	r := t.TempDir()
+	for path, v := range map[string]string{"proc/self/cgroup": "0::/", "proc/self/status": "Cpus_allowed_list: 0-3", "proc/meminfo": "MemAvailable: 1048576 kB", "sys/fs/cgroup/cpu.max": "50000 100000", "sys/fs/cgroup/memory.current": "123", "sys/fs/cgroup/memory.high": "max", "sys/fs/cgroup/memory.max": "423"} {
+		p := filepath.Join(r, path)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(v), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, e := Host(t.Context(), r)
+	if e != nil || h.Headroom.Value != 300 || h.CPUQuota.Value != 0.5 {
+		t.Fatal(h.Headroom, h.CPUQuota, e)
+	}
+}
+
+func TestCommandDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := Exec(ctx, "sh", "-c", "sleep 1 & exit 0")
+	if err == nil || time.Since(start) > 700*time.Millisecond {
+		t.Fatal(err, time.Since(start))
+	}
+}
+
+func TestCommandCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := Exec(ctx, "true"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

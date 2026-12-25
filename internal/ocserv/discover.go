@@ -1,0 +1,366 @@
+package ocserv
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
+)
+
+type Unit struct {
+	Service   string
+	Args      []string
+	ExecStart string
+	Active    bool
+	PID       int
+}
+
+type Options struct {
+	Root, Config, Service string
+	Units                 []Unit
+}
+
+var argRE = regexp.MustCompile(`(?:^|\s)(?:-c\s+|--config[= ]+)(?:"([^"]+)"|([^ ;}]+))`)
+
+func configArg(args []string) string {
+	for n, a := range args {
+		if (a == "-c" || a == "--config") && n+1 < len(args) {
+			return args[n+1]
+		}
+		if v, ok := strings.CutPrefix(a, "--config="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func units(ctx context.Context, service string) []Unit {
+	var names []string
+	if service != "" {
+		names = []string{service}
+	} else {
+		b, e := system.Exec(ctx, "systemctl", "list-units", "--all", "--plain", "--no-legend", "ocserv*.service")
+		if e == nil {
+			for line := range strings.SplitSeq(string(b), "\n") {
+				if f := strings.Fields(line); len(f) > 0 {
+					names = append(names, f[0])
+				}
+			}
+		}
+	}
+	var list []Unit
+	seen := map[int]bool{}
+	for _, name := range names {
+		b, e := system.Exec(ctx, "systemctl", "show", "-p", "ActiveState,MainPID,ExecStart,EnvironmentFiles", "--", name)
+		if e != nil {
+			continue
+		}
+		u := Unit{Service: name}
+		for line := range strings.SplitSeq(string(b), "\n") {
+			key, v, _ := strings.Cut(line, "=")
+			switch key {
+			case "ActiveState":
+				u.Active = v == "active"
+			case "MainPID":
+				pid, err := strconv.Atoi(v)
+				if err == nil && pid > 0 {
+					u.PID = pid
+					seen[pid] = true
+					args, e := system.Read(fmt.Sprintf("/proc/%d/cmdline", pid))
+					if e == nil {
+						u.Args = strings.Split(args, "\x00")
+					}
+				}
+			case "ExecStart":
+				u.ExecStart = v
+			case "EnvironmentFiles":
+				for _, p := range strings.Fields(v) {
+					if filepath.IsAbs(p) {
+						env, e := system.Read(p)
+						if e == nil {
+							for l := range strings.SplitSeq(env, "\n") {
+								if k, value, ok := strings.Cut(l, "="); ok && (k == "CONFIG" || k == "OCSERV_CONFIG") {
+									u.ExecStart += " -c " + strings.Trim(value, "'\"")
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		list = append(list, u)
+	}
+	if service != "" {
+		return list
+	}
+	procs, e := os.ReadDir("/proc")
+	if e != nil {
+		return list
+	}
+	for _, entry := range procs {
+		pid, e := strconv.Atoi(entry.Name())
+		if e != nil || seen[pid] {
+			continue
+		}
+		name, e := system.Read("/proc/" + entry.Name() + "/comm")
+		if e != nil || name != "ocserv" {
+			continue
+		}
+		cmd, e := system.Read("/proc/" + entry.Name() + "/cmdline")
+		if e != nil {
+			continue
+		}
+		args := strings.Split(cmd, "\x00")
+		if filepath.Base(args[0]) == "ocserv" {
+			list = append(list, Unit{Args: args, Active: true, PID: pid})
+		}
+	}
+	return list
+}
+
+func Discover(ctx context.Context, o Options) ([]system.Instance, error) {
+	if o.Root == "" {
+		o.Root = "/"
+	}
+	live := o.Root == "/" && o.Units == nil
+	var installed, pkgPath string
+	if live {
+		o.Units = units(ctx, "")
+		if o.Service != "" && !slices.ContainsFunc(o.Units, func(u Unit) bool { return u.Service == o.Service }) {
+			o.Units = append(o.Units, units(ctx, o.Service)...)
+		}
+		if b, e := system.Exec(ctx, "dpkg-query", "-W", "-f=${Status} ${Version}", "ocserv"); e == nil {
+			if v, ok := strings.CutPrefix(string(b), "install ok installed "); ok {
+				installed = v
+			}
+		}
+		if b, e := system.Exec(ctx, "dpkg-query", "-L", "ocserv"); e == nil {
+			for p := range strings.SplitSeq(string(b), "\n") {
+				if strings.HasSuffix(p, "/ocserv.conf") && strings.HasPrefix(p, "/etc/") {
+					pkgPath = p
+					break
+				}
+			}
+		}
+	}
+	var fallback string
+	for _, p := range []string{pkgPath, "/etc/ocserv/ocserv.conf", "/usr/local/etc/ocserv/ocserv.conf", "/opt/ocserv/etc/ocserv.conf"} {
+		if p != "" {
+			if _, e := os.Stat(filepath.Join(o.Root, p)); !os.IsNotExist(e) {
+				fallback = p
+				break
+			}
+		}
+	}
+	if len(o.Units) == 0 {
+		found := fallback != "" || installed != "" || o.Config != "" || o.Service != ""
+		if live {
+			if _, err := exec.LookPath("ocserv"); err == nil {
+				found = true
+			}
+		}
+		if !found {
+			return []system.Instance{}, ctx.Err()
+		}
+		o.Units = []Unit{{Service: o.Service}}
+	}
+	result := []system.Instance{}
+	for _, unit := range o.Units {
+		if o.Service != "" && unit.Service != o.Service {
+			continue
+		}
+		i := system.Instance{Service: unit.Service, Active: unit.Active, Installed: installed, Running: "unknown", Settings: map[string]string{}, Checks: map[string]system.Measurement[bool]{}}
+		add := func(p string) {
+			if p != "" && !slices.Contains(i.Candidates, p) {
+				i.Candidates = append(i.Candidates, p)
+			}
+		}
+		add(o.Config)
+		add(configArg(unit.Args))
+		for _, m := range argRE.FindAllStringSubmatch(unit.ExecStart, -1) {
+			add(m[1] + m[2])
+		}
+		if len(i.Candidates) == 0 {
+			add(fallback)
+		}
+		if len(i.Candidates) > 0 {
+			i.Config = i.Candidates[0]
+		}
+		if i.Config != "" {
+			path := filepath.Join(o.Root, i.Config)
+			raw, e := system.Read(path)
+			if e != nil {
+				i.Checks["config"] = system.Missing[bool]("config", e)
+			} else {
+				i.Checks["config"] = system.Valid("config", true)
+				settings(raw, i.Settings)
+				for _, key := range []string{"config-per-user", "config-per-group"} {
+					if dir := i.Settings[key]; dir != "" {
+						files, err := os.ReadDir(filepath.Join(o.Root, dir))
+						if err != nil {
+							i.Checks[key] = system.Missing[bool](key, err)
+							continue
+						}
+						for _, file := range files {
+							if file.Type().IsRegular() {
+								data, err := system.Read(filepath.Join(o.Root, dir, file.Name()))
+								if err != nil {
+									i.Checks[key] = system.Missing[bool](key, fmt.Errorf("override unreadable"))
+									continue
+								}
+								options := map[string]string{}
+								settings(data, options)
+								for k := range options {
+									i.Checks["override."+k] = system.Valid(key, true)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if live && unit.Active && len(i.Candidates) <= 1 {
+			observe(ctx, &i, len(o.Units) == 1, unit.PID)
+		}
+		result = append(result, i)
+	}
+	return result, ctx.Err()
+}
+
+func settings(raw string, values map[string]string) {
+	for line := range strings.SplitSeq(raw, "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		if strings.HasPrefix(strings.TrimSpace(line), "[") {
+			break
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		switch k {
+		case "tcp-port", "udp-port", "dpd", "mobile-dpd", "keepalive", "mtu", "output-buffer", "no-udp", "try-mtu-discovery", "switch-to-tcp-timeout", "max-clients", "max-same-clients", "tx-data-per-sec", "rx-data-per-sec", "occtl-socket-file", "config-per-user", "config-per-group":
+			values[k] = strings.Trim(strings.TrimSpace(v), "\"")
+		}
+	}
+}
+
+func observe(parent context.Context, i *system.Instance, single bool, pid int) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	if i.Service != "" {
+		b, e := system.Exec(ctx, "journalctl", "-u", i.Service, "-n", "50", "--no-pager", "-o", "cat")
+		if e != nil {
+			i.Checks["journal"] = system.Missing[bool]("journal", e)
+		} else {
+			i.Checks["recent_dtls_error"] = system.Valid("journal", strings.Contains(strings.ToLower(string(b)), "dtls handshake failed"))
+		}
+	}
+	listeners, listenErr := system.Exec(ctx, "ss", "-Hlnptu")
+	for _, proto := range []string{"tcp", "udp"} {
+		key := proto + "_listening"
+		if listenErr != nil {
+			i.Checks[key] = system.Missing[bool]("ss", listenErr)
+			continue
+		}
+		i.Checks[key] = listening(string(listeners), proto, i.Settings[proto+"-port"], pid)
+	}
+	args := []string{"--json"}
+	if socket := i.Settings["occtl-socket-file"]; socket != "" {
+		args = append(args, "--socket-file", socket)
+	} else if !single {
+		i.Checks["occtl"] = system.Missing[bool]("ambiguous socket", nil)
+		return
+	}
+	args = append(args, "show")
+	status, err := system.Exec(ctx, "occtl", append(args, "status")...)
+	if err == nil {
+		var v map[string]json.RawMessage
+		if e := json.Unmarshal(status, &v); e == nil {
+			for k, b := range v {
+				if strings.EqualFold(k, "version") || strings.EqualFold(k, "server version") {
+					var ver string
+					if json.Unmarshal(b, &ver) == nil {
+						i.Running = ver
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
+		i.Checks["occtl_status"] = system.Missing[bool]("occtl", err)
+	}
+	body, e := system.Exec(ctx, "occtl", append(args, "users")...)
+	if e == nil {
+		i.Connections, e = ParseUsers(body)
+	}
+	if e != nil {
+		i.Checks["occtl"] = system.Missing[bool]("occtl", e)
+		return
+	}
+	i.Checks["occtl"] = system.Valid("occtl", true)
+	for n := range i.Connections {
+		if ctx.Err() != nil {
+			break
+		}
+		c := &i.Connections[n]
+		id := strconv.Itoa(c.PID)
+		if c.Protocol == "unknown" {
+			if b, e := system.Exec(ctx, "occtl", append(args, "id", id)...); e == nil {
+				if detail, e := ParseUsers(b); e == nil && len(detail) == 1 && detail[0].PID == c.PID {
+					c.Protocol = detail[0].Protocol
+				}
+			}
+		}
+		raw, e := system.Read("/proc/" + id + "/status")
+		if e != nil {
+			c.RSS = system.Missing[uint64]("VmRSS", e)
+			continue
+		}
+		for line := range strings.SplitSeq(raw, "\n") {
+			if strings.HasPrefix(line, "VmRSS:") {
+				f := strings.Fields(line)
+				if len(f) >= 2 {
+					v, e := strconv.ParseUint(f[1], 10, 64)
+					if e == nil {
+						c.RSS = system.Valid("VmRSS", v)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A port match without process visibility is insufficient for per-instance attribution.
+func listening(raw, proto, port string, pid int) system.Measurement[bool] {
+	unknown := system.Missing[bool]("ss", nil)
+	if pid <= 0 || port == "" || port == "0" {
+		return unknown
+	}
+	hidden := false
+	for line := range strings.SplitSeq(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 || fields[0] != proto || !strings.HasSuffix(fields[4], ":"+port) {
+			continue
+		}
+		if strings.Contains(line, "pid="+strconv.Itoa(pid)+",") {
+			return system.Valid("ss", true)
+		}
+		if !strings.Contains(line, "pid=") {
+			hidden = true
+		}
+	}
+	if hidden {
+		return unknown
+	}
+	return system.Valid("ss", false)
+}

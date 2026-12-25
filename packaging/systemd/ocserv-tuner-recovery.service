@@ -1,0 +1,14 @@
+[Unit]
+Description=Recover interrupted ocserv tuning before dependent services
+DefaultDependencies=no
+After=local-fs.target systemd-sysctl.service
+Before=basic.target
+RequiresMountsFor=/var/lib/ocserv-tuner /usr/local/sbin
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ocserv-tuner recover --boot
+TimeoutStartSec=60s
+
+[Install]
+WantedBy=basic.target

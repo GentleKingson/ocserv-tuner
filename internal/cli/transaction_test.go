@@ -1,0 +1,132 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GentleKingson/ocserv-tuner/internal/report"
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
+	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
+	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
+)
+
+func TestWriteCommands(t *testing.T) {
+	ctx := t.Context()
+	s, e := transaction.Open(filepath.Join(t.TempDir(), "store"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	changed := false
+	failed := false
+	s.Runtime = &transaction.Runtime{Arm: func(context.Context, string, uint64, time.Duration) error { return nil }, Disarm: func(context.Context, string, uint64) error { return nil }, Check: func(context.Context, tuning.Plan) (transaction.Health, error) { return transaction.Health{}, nil }, Prepare: func(context.Context, tuning.Operation, bool) (transaction.Entry, error) {
+		return transaction.Entry{}, nil
+	}, Execute: func(_ context.Context, _ transaction.Entry, phase transaction.Phase) error {
+		if phase == transaction.Undo && failed {
+			return transaction.ErrDrift
+		}
+		if phase == transaction.Trial {
+			changed = true
+		}
+		if phase == transaction.Undo {
+			changed = false
+		}
+		return nil
+	}}
+	p := tuning.Plan{Schema: 1, Tool: report.Version, Rules: 1, BootID: transaction.BootID()}
+	o := transaction.Options{Authorized: true, Temporary: true}
+	if id, e := s.Apply(ctx, p, o); e != nil || id != "" {
+		t.Fatal(id, e)
+	}
+	p.Operations = []tuning.Operation{{Kind: "ocserv", Key: "dpd", Before: "90", Target: "30", Activation: "reload", Risk: "medium"}}
+	p.Digest = p.Hash()
+	if _, e = s.Apply(ctx, p, o); !errors.Is(e, transaction.ErrAuthorization) || changed {
+		t.Fatal(e)
+	}
+	o.AlternateAccess = true
+	env, e := startPlan(ctx, s, p, o)
+	if e != nil || transactionCode(env, e) != 16 || !changed {
+		t.Fatal(env, e)
+	}
+	if _, e = Transaction(ctx, []string{"confirm"}, s); e == nil {
+		t.Fatal("trial committed")
+	}
+	failed = true
+	env, e = Transaction(ctx, []string{"rollback"}, s)
+	if transactionCode(env, e) != 10 {
+		t.Fatal(env, e)
+	}
+	failed = false
+	if _, e = Transaction(ctx, []string{"recover"}, s); e != nil || changed {
+		t.Fatal(e)
+	}
+	if _, e = Transaction(ctx, []string{"transaction", "status"}, s); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestLiveBudgetSignals(t *testing.T) {
+	s := system.Snapshot{Deltas: map[string]system.Measurement[uint64]{}}
+	s.Gauges = map[string]system.Measurement[uint64]{}
+	for k, v := range map[string]uint64{"cpu.steal": 0, "cpu.idle": 30, "cpu.total": 100} {
+		s.Deltas[k] = system.Valid("test", v)
+	}
+	budgetSignals(&s, "some avg10=0.00 avg60=0.00 avg300=0.00 total=100", tuning.Intent{Dedicated: true})
+	if s.Gauges["cpu_safe"].Value != 1 || s.Gauges["memory_safe"].Value != 1 || s.Gauges["impact_known"].Value != 1 {
+		t.Fatal(s.Gauges)
+	}
+}
+
+func TestRecoveryFlags(t *testing.T) {
+	for _, a := range [][]string{{"recover", "--check=true", "--json"}, {"--json", "recover", "--check"}, {"recover", "--check=false"}} {
+		var b bytes.Buffer
+		code := Run(t.Context(), append(a, "--tuner-config", "/missing/preferences"), nil, &b, &b)
+		if a[len(a)-1] == "--check=false" {
+			if code != Invalid {
+				t.Fatal(code)
+			}
+		} else if code == Invalid || strings.Contains(b.String(), "preferences") {
+			t.Fatal(code, b.String())
+		}
+	}
+}
+
+func TestNoRecoveryMutationOnBadArgs(t *testing.T) {
+	s, e := transaction.Open(filepath.Join(t.TempDir(), "store"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = Transaction(t.Context(), []string{"recover", "--generation", "5"}, s); e == nil {
+		t.Fatal("missing timer id")
+	}
+}
+
+func TestPendingObservation(t *testing.T) {
+	root := t.TempDir()
+	if warning := transactionWarning(root); warning != "" {
+		t.Fatal(warning)
+	}
+	if _, e := os.Stat(filepath.Join(root, "var")); !os.IsNotExist(e) {
+		t.Fatal("read created state")
+	}
+	path := filepath.Join(root, "var/lib/ocserv-tuner")
+	if e := os.MkdirAll(path, 0700); e != nil {
+		t.Fatal(e)
+	}
+	s, e := transaction.Open(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	id, e := s.Claim("trial")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if warning := transactionWarning(root); !strings.Contains(warning, string(id)) {
+		t.Fatal(warning)
+	}
+}

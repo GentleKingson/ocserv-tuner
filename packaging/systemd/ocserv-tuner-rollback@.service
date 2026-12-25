@@ -1,0 +1,9 @@
+[Unit]
+Description=Recover interrupted ocserv transaction %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ocserv-tuner recover --timer-instance %i
+Restart=on-failure
+RestartSec=5s

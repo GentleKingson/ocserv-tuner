@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "boot_id": "lab",
+  "start": "2026-12-26T10:00:00Z",
+  "end": "2026-12-26T10:00:20Z",
+  "host": {
+    "os": "Debian 13", "arch": "amd64",
+    "headroom_bytes": {"status":"valid","source":"fixture","value":268435456,"observed_at":"2026-12-26T10:00:20Z","samples":1},
+    "virtualization":{"status":"unknown"},
+    "effective_cpus": {"status":"unknown"}
+  },
+  "instances": [{
+    "service":"ocserv.service",
+    "config":"/etc/ocserv/ocserv.conf",
+    "active":true,
+    "settings":{"dpd":"90","mobile-dpd":"1800","keepalive":"300","try-mtu-discovery":"false"}
+  }],
+  "gauges": {
+    "memory_safe":{"status":"valid","source":"fixture","value":1,"observed_at":"2026-12-26T10:00:20Z","samples":1}
+  }
+}

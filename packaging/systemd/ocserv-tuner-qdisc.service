@@ -1,0 +1,12 @@
+[Unit]
+Description=Restore committed ocserv egress queue
+After=ocserv-tuner-recovery.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/ocserv-tuner/queue.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ocserv-tuner recover --queue
+
+[Install]
+WantedBy=multi-user.target

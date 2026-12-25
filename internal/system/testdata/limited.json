@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "boot_id": "lab",
+  "start": "2026-12-26T10:00:00Z",
+  "end": "2026-12-26T10:00:20Z",
+  "host": {
+    "os": "Debian 13", "arch":"amd64",
+    "headroom_bytes":{"status":"unknown"},
+    "effective_cpus":{"status":"unknown"},
+    "virtualization":{"status":"unknown"}
+  },
+  "deltas":{"Udp.RcvbufErrors":{"value":0,"status":"valid","source":"snmp","samples":2,"observed_at":"2026-12-26T10:00:20Z"}},
+  "capabilities":{"udp":{"status":"unavailable","reason":"permission denied"}},
+  "instances":[{"service":"ocserv.service","config":"/opt/example.org/vpn.conf","active":true,"settings":{"udp-port":"0"}}],
+  "routes":["default eth0 192.0.2.1"]
+}
