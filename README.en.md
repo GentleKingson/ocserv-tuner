@@ -1,0 +1,32 @@
+# ocserv-tuner
+
+[中文](README.md)
+
+Inspect ocserv and Linux networking, preview tuning changes, and compare VPN measurements. The server targets Debian 12/13 and Ubuntu 22.04/24.04/26.04 on x64. Clients target Linux and Windows x64 and macOS x64 and ARM64.
+
+## Quick start
+
+Use the Go version in go.mod and Make. Run the last two commands on Linux x64.
+
+```sh
+make check
+make build clients
+build/ocserv-tuner diagnose --quick
+build/ocserv-tuner plan --mode balanced
+```
+
+For signed releases, obtain the installation script and Ed25519 public key through an independent trusted channel. Run `sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem`. This installs the CLI only. Set up the [recovery units](docs/recovery.md) before making tuning changes. Keep a separate SSH session or console available.
+
+## Install and maintain ocserv
+
+Run `sudo ocserv-tuner install` for the quick wizard or add --advanced for port and IPv6 prompts. The default channel uses [ocserv-pkg](https://github.com/GentleKingson/ocserv-pkg) with checksums from the same tag. Use --source apt for the distribution candidate. The CLI uses existing repositories and indexes.
+
+```sh
+sudo ocserv-tuner install --version 1.6.1 --dry-run
+sudo ocserv-tuner install --file /srv/ocserv.deb --trust-local --offline --yes
+sudo ocserv-tuner install --resume --domain vpn.example.org --cert /etc/vpn/fullchain.pem --key /etc/vpn/key.pem --auth pam --dns 10.1.0.53 --routes 10.1.0.0/16 --start --yes
+```
+
+Choose the appropriate entry point. Offline installs require dependencies in advance. Trust local packages only after reviewing their origin and maintainer scripts. Missing inputs leave the service stopped. With plain authentication, --account supplies the first username and ocpasswd reads the password from the terminal. --enable authorizes autostart separately. Verify the intended network with a real VPN client before asserting --network-verified. Forwarding, firewall and NAT remain administrator responsibilities.
+
+Existing installations default to observation. Use install --manage --service ocserv.service --yes to save a selected baseline. Use upgrade --check, upgrade --download-only or migrate --to ocserv-pkg --dry-run for review. Package changes require --yes and --allow-restart. Keep the existing channel unless explicitly migrating. Use update --check for signed CLI releases. Uninstall retains ocserv and its data. Review [maintenance](MAINTAINING.md), [recovery](docs/recovery.md), [tuning](docs/tuning.md) and [benchmarking](docs/benchmark.md) before operating a live host.

@@ -1,6 +1,6 @@
 # 事务与故障恢复
 
-本阶段用于开发和隔离验收。服务端只支持 Linux x64。尚未通过真实 ocserv、systemd 和 tc 联调，勿直接在唯一管理通道所在的生产 VPS 试用。
+本阶段用于开发和隔离验收。服务端只支持 Linux x64。保留独立控制台和恢复路径，勿直接在唯一管理通道所在的生产 VPS 试用。
 
 ## 准备隔离来宾
 
@@ -37,3 +37,11 @@ ocserv-tuner rollback
 4. 用 history、drift、snapshot list、snapshot show ID 和 snapshot diff ID 检查历史。snapshot create 备份已纳入基线的资源。无活动事务时 rollback 预览最近一次提交的逆变更，restore 默认预览基线，也接受快照 ID。审核后将 --yes --alternate-access 放在 ID 前执行新事务。跨启动身份无法核实时拒绝历史覆盖。
 
 开机恢复不复制旧启动的内核运行值。若无法确定启动定义、设备未就绪或证据缺失，请从控制台处理并复查。队列内已消费的数据包和断开连接无法恢复。
+
+## 包操作与恢复
+
+安装维护与调优共用互斥锁。包管理器中断后先检查 dpkg、APT 子进程和锁，确认操作已结束再运行 dpkg --audit。保留 /var/lib/ocserv-tuner/installation 下的 pending.json、apt.log、previous.conf、previous.json 和 previous-source.json。核对 ocserv.service 是否仍被本次安装临时屏蔽。不要删除 APT 锁或直接替换包管理的二进制。
+
+upgrade --restore --dry-run 预演旧包恢复。仅在可信旧包仍有缓存、所需依赖已安装且配置可用时，才执行 upgrade --restore --yes --allow-restart。降级保留现有 conffile，手工对照 previous.conf 和 .dpkg-dist。没有可信旧包时检查配置备份并选择兼容包。维护脚本和其他依赖的变化需要单独核实。
+
+uninstall --restore --yes 会尝试恢复调优基线。先核实备用管理通道。出现待确认事务时，验证服务并 confirm 后重新运行卸载。保留队列时使用 --retain-components 保留程序和单元。工具自更新前的副本位于 /usr/local/sbin/ocserv-tuner.previous，手工恢复前检查版本及文件权限。

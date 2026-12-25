@@ -48,6 +48,7 @@ case $1 in
         apt-get update -o APT::Update::Error-Mode=any
         ;;
     migration)
+        set -x
         tool=./ocserv-tuner
         "$tool" install --source apt --yes --json
         test "$(systemctl is-active ocserv)" = inactive
@@ -61,7 +62,7 @@ ExecStart=/bin/true
 UNIT
         systemctl daemon-reload
         systemctl start ocserv-other.service
-        if "$tool" migrate --to ocserv-pkg --version 1.6.0 --dry-run >shared 2>&1; then exit 1; fi
+        if "$tool" migrate --to ocserv-pkg --version 1.6.0 --dry-run >shared 2>&1; then cat shared; exit 1; fi
         grep -F 'shared installation' shared || { cat shared; exit 1; }
         systemctl is-active ocserv-other.service
         systemctl stop ocserv-other.service

@@ -27,7 +27,12 @@ type Record struct{ Version, Channel, SHA256, File string }
 
 func Inspect(ctx context.Context, instances []system.Instance) (Inventory, error) {
 	v := Inventory{Mode: "observe", Source: "unknown", Running: "unknown"}
+	hasDefault := false
 	for _, i := range instances {
+		if i.Installed != "" {
+			v.Installed = i.Installed
+			v.Source = "detected"
+		}
 		if strings.HasPrefix(i.Service, "ocserv-tuner-") {
 			continue
 		}
@@ -35,13 +40,16 @@ func Inspect(ctx context.Context, instances []system.Instance) (Inventory, error
 			i.Service = "ocserv.service"
 		}
 		v.Affected = append(v.Affected, Instance{i.Service, i.Config, i.Running, i.Active, len(i.Connections)})
-		if i.Installed != "" {
-			v.Installed = i.Installed
-			v.Source = "detected"
+		if i.Service == "ocserv.service" {
+			hasDefault = true
 		}
 		if i.Active && i.Running != "" {
 			v.Running = i.Running
 		}
+	}
+	// systemctl list-units omits inactive units after garbage collection.
+	if v.Installed != "" && !hasDefault {
+		v.Affected = append(v.Affected, Instance{Service: "ocserv.service", Config: Config, Running: "unknown"})
 	}
 	return v, ctx.Err()
 }

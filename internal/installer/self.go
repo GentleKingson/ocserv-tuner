@@ -132,7 +132,10 @@ func Update(ctx context.Context, tag string, check bool) (string, error) {
 	if !versionRE.MatchString(tag) {
 		return "", fmt.Errorf("invalid version")
 	}
-	name := "ocserv-tuner-" + tag + "-linux-amd64.tar.gz"
+	name, e := AssetName(tag, "server", "linux", "amd64")
+	if e != nil {
+		return "", e
+	}
 	sums, e := download(ctx, repo, tag, "SHA256SUMS", 1<<20)
 	if e != nil {
 		return "", e

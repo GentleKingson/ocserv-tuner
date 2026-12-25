@@ -2,6 +2,7 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -56,4 +57,59 @@ jobs:
       - run: go test -count=1 -timeout 120s ./internal/cli/client ./internal/benchmark
       - run: go test -count=1 -timeout 60s ./internal/system -run TestSplitRoute
       - if: runner.os == 'Linux'
-        run: make clients
+        run: make dist
+  release:
+    needs: [server, clients]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'GentleKingson/ocserv-tuner'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build stable tag with the pinned verification key
+        env:
+          PUBLIC_KEY_DER: ${{ vars.PUBLIC_KEY_DER }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $PUBLIC_KEY_DER =~ ^[A-Za-z0-9+/]+=*$ ]]
+          echo "$PUBLIC_KEY_DER" | base64 -d | openssl pkey -pubin -inform DER -out "$RUNNER_TEMP/public.pem"
+          openssl pkey -in "$RUNNER_TEMP/public.pem" -pubin -noout -text | grep -qi ed25519
+          make dist VERSION="$GITHUB_REF_NAME"
+          cd dist
+          test "$(wc -l <SHA256SUMS)" -eq 5
+          sha256sum -c SHA256SUMS
+      - name: Sign and verify exact manifest
+        env:
+          SIGNING_KEY: ${{ secrets.ED25519_PRIVATE_PEM }}
+        run: |
+          set -euo pipefail
+          cd dist
+          openssl pkeyutl -sign -rawin -inkey <(printf '%s\n' "$SIGNING_KEY") -in SHA256SUMS -out SHA256SUMS.sig
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public.pem" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+      - name: Verify uploaded draft before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release or draft already exists, review it manually" >&2
+            exit 1
+          fi
+          gh release create "$tag" --verify-tag --draft --generate-notes dist/*.tar.gz dist/*.zip dist/SHA256SUMS dist/SHA256SUMS.sig
+          gh release download "$tag" -D "$RUNNER_TEMP/received"
+          cd "$RUNNER_TEMP/received"
+          test "$(find . -type f | wc -l)" -eq 7
+          cmp SHA256SUMS "$GITHUB_WORKSPACE/dist/SHA256SUMS"
+          sha256sum -c SHA256SUMS
+          openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/public.pem" -in SHA256SUMS -sigfile SHA256SUMS.sig
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

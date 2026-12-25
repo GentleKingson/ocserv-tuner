@@ -29,3 +29,5 @@ benchmark history、benchmark show ID、benchmark compare ID1 ID2 和 benchmark 
 benchmark --compare 同时需要 --bind、--credential-file、明确的调优参数、--alternate-access 和 --yes。两次配对使用不同凭据和动态端口，各占总载荷一半。复测按预设时限执行，结束或中断均恢复。apply --compare 默认保留人工确认，附加 --temporary 时也会恢复。仅在有独立管理通道且安装了恢复单元的隔离来宾试用。
 
 真实 macOS 和 Windows 验收应核对连接前后的网卡、分流路由、DNS、协议和重连。Windows 凭据文件须用本机 ACL 限制读取。原生回环和交叉编译不能替代真实 VPN 测试。
+
+升级或迁移后重新检查进程版本、连接协议和路径，再建立新基线。

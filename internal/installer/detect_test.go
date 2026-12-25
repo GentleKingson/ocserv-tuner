@@ -16,3 +16,10 @@ func TestRunningVersion(t *testing.T) {
 		t.Fatal(inv)
 	}
 }
+
+func TestUnloadedDefault(t *testing.T) {
+	i, e := Inspect(t.Context(), []system.Instance{{Service: "ocserv-other.service", Installed: "1.3", Active: true, Config: Config}})
+	if e != nil || len(i.Affected) != 2 {
+		t.Fatal(i, e)
+	}
+}
