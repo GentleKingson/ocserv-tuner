@@ -70,7 +70,14 @@ func verify(dir string) error {
 			return e
 		}
 	}
-	return CheckTopology(a, b)
+	if e := CheckTopology(a, b); e != nil {
+		return e
+	}
+	status := read("lifecycle")
+	if err != nil {
+		return err
+	}
+	return CheckLifecycle(Evidence{Status: status, Passed: passed})
 }
 func main() {
 	if len(os.Args) != 2 {

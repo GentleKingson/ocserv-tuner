@@ -31,7 +31,10 @@ snapshot() {
 export ARCH=amd64
 snapshot before
 trap 'snapshot after' EXIT
-sudo --preserve-env=DIST,ARCH,GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/acceptance/vm.sh
+for SCENARIO in migration vpn; do
+    export SCENARIO
+    sudo --preserve-env=DIST,ARCH,SCENARIO,GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/acceptance/vm.sh
+done
 snapshot after
 go run ./tests/acceptance results
 echo PASSED >results/status

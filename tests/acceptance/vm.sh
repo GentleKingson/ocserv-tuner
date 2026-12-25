@@ -198,6 +198,14 @@ for ns in c1 c2 c3; do
 done
 scp "${opts[@]}" -P ${port} package.deb test.key test.crt passwd "$here/guest.sh" "$out/../build/ocserv-tuner" "$out"/../packaging/systemd/*.service tester@127.0.0.1:
 guest prepare
+if [[ $SCENARIO == migration ]]; then
+    phase migration
+    echo FAILED >"$out/status"
+    guest migration "$(sed -n '2p' "$out/inputs")"
+    remote true
+    passed MIGRATE UPGRADE-CONFIG SHARED-BLOCK
+    exit 0
+fi
 phase install
 echo FAILED >"$out/status"
 if ! guest install "$version" 2>&1 | tee "$out/install.log"; then
@@ -206,6 +214,7 @@ if ! guest install "$version" 2>&1 | tee "$out/install.log"; then
     fi
     exit 1
 fi
+passed INSTALL-STOPPED REPEAT RESUME MANAGE
 passed PKG-{02..08} SVC-01
 echo INFRA_ERROR >"$out/status"
 guest tools
@@ -220,3 +229,8 @@ source "$here/vpn.sh"
 check_vpn
 passed TCP DTLS
 source "$here/scenarios.sh"
+phase uninstall
+guest uninstall
+remote true
+passed UNINSTALL-ACCOUNT
+echo PASSED > "$out/lifecycle"

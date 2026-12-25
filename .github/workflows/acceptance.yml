@@ -52,7 +52,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: QEMU and network namespace acceptance
+      - name: Package lifecycle, QEMU and network namespace acceptance
         env:
           DIST: ${{ matrix.dist }}
           RELEASE: ${{ needs.plan.outputs.tag }}

@@ -47,9 +47,44 @@ case $1 in
     prepare)
         apt-get update -o APT::Update::Error-Mode=any
         ;;
+    migration)
+        tool=./ocserv-tuner
+        "$tool" install --source apt --yes --json
+        test "$(systemctl is-active ocserv)" = inactive
+        echo '# retained by migration' >>"$conf"
+        sha256sum "$conf" >original
+        cat >/run/systemd/system/ocserv-other.service <<'UNIT'
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+UNIT
+        systemctl daemon-reload
+        systemctl start ocserv-other.service
+        if "$tool" migrate --to ocserv-pkg --version 1.6.0 --dry-run >shared 2>&1; then exit 1; fi
+        grep -F 'shared installation' shared || { cat shared; exit 1; }
+        systemctl is-active ocserv-other.service
+        systemctl stop ocserv-other.service
+        rm /run/systemd/system/ocserv-other.service
+        systemctl daemon-reload
+        "$tool" migrate --to ocserv-pkg --version 1.6.0 --yes --allow-restart --allow-dependencies --json
+        sha256sum -c original
+        "$tool" upgrade --version "$2" --allow-restart --yes --json
+        sha256sum -c original
+        grep -F '"Channel":"ocserv-pkg"' /var/lib/ocserv-tuner/installation/source.json
+        dpkg-query -W -f='${Version}' ocserv | grep -F "${2%%-*}-"
+        ;;
+    uninstall)
+        sha256sum "$conf" /etc/ocserv/passwd >retained
+        /usr/local/sbin/ocserv-tuner uninstall --yes --json
+        test ! -e /usr/local/sbin/ocserv-tuner
+        sha256sum -c retained
+        systemctl is-active ocserv
+        ocserv --test-config --config "$conf"
+        ;;
     install)
         ! dpkg-query -W ocserv >/dev/null 2>&1 || exit 1
-        "${install[@]}" ./package.deb
+        ./ocserv-tuner install --file ./package.deb --trust-local --yes --json | grep -F CONFIG_PENDING
         apt-get check
         dpkg-query -W -f='${Version}' ocserv | grep -Fx "$2"
         getent passwd ocserv
@@ -62,7 +97,9 @@ case $1 in
         test "$(systemctl is-active ocserv)" = inactive
         ocserv --test-config --config "$conf"
         sha256sum "$conf" >original
-        "${install[@]}" --reinstall ./package.deb
+        ./ocserv-tuner install --yes --json | grep -F observe
+        ./ocserv-tuner install --resume --yes --json | grep -F CONFIG_PENDING
+        ./ocserv-tuner install --manage --service ocserv.service --yes --json | grep -F manage
         sha256sum -c original
         test "$(systemctl is-active ocserv)" = inactive
         ;;
