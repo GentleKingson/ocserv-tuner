@@ -27,6 +27,12 @@ func readiness(running, verified bool) Readiness {
 	}
 	return Readiness{"READY", true, true}
 }
+func (d Draft) serverRoots() string {
+	if d.ServerCA != "" || d.Auth == "certificate" {
+		return d.ServerCA
+	}
+	return d.CA
+}
 func certificate(d Draft) error {
 	if d.Domain == "" || !filepath.IsAbs(d.Key) || !filepath.IsAbs(d.Cert) || strings.Contains(strings.ToLower(filepath.Base(d.Cert)), "test.") {
 		return fmt.Errorf("provide production certificate, private key and domain")
@@ -36,8 +42,8 @@ func certificate(d Draft) error {
 		return e
 	}
 	opts := x509.VerifyOptions{DNSName: d.Domain, Intermediates: x509.NewCertPool()}
-	if d.CA != "" {
-		b, e := os.ReadFile(d.CA)
+	if roots := d.serverRoots(); roots != "" {
+		b, e := os.ReadFile(roots)
 		if e != nil {
 			return e
 		}

@@ -33,7 +33,7 @@ func Preset(name string) (Profile, error) {
 		p.Rounds = 3
 	case "stability":
 		p.Duration = 15 * time.Minute
-		p.Bytes = 100 << 20
+		p.Bytes = 64 << 10
 	default:
 		return p, fmt.Errorf("unknown preset or missing custom limits")
 	}

@@ -29,6 +29,7 @@ type credential struct {
 	Expires        time.Time
 }
 type Session struct {
+	device     string
 	receipts   map[receipt]traffic
 	active     map[string]int
 	fanout     map[string]int
@@ -215,7 +216,32 @@ func (s *Session) serve() {
 		})
 	}
 }
+func dialTLS(ctx context.Context, addr, device string, cfg *tls.Config) (net.Conn, error) {
+	ap, e := netip.ParseAddrPort(addr)
+	if e != nil {
+		return nil, e
+	}
+	p, e := system.TransportRoute(ctx, "tcp", ap)
+	if e != nil {
+		return nil, e
+	}
+	child, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c, e := p.Dial(child, "tcp", addr, device)
+	if e != nil {
+		return nil, e
+	}
+	conn := tls.Client(c, cfg)
+	if e = conn.HandshakeContext(child); e != nil {
+		c.Close()
+		return nil, e
+	}
+	return conn, nil
+}
 func Pair(ctx context.Context, addr string, raw []byte) (*Session, error) {
+	return PairOn(ctx, addr, raw, "")
+}
+func PairOn(ctx context.Context, addr string, raw []byte, device string) (*Session, error) {
 	var cr credential
 	ap, e := netip.ParseAddrPort(addr)
 	if e != nil || len(raw) > 8192 || strict(raw, &cr) != nil || cr.ID == "" || cr.Token == "" || !time.Now().Before(cr.Expires) || fmt.Sprintf("%x", sha256.Sum256(cr.Cert)) != cr.Pin {
@@ -228,7 +254,7 @@ func Pair(ctx context.Context, addr string, raw []byte) (*Session, error) {
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
 	cfg := &tls.Config{RootCAs: roots, ServerName: ap.Addr().String(), MinVersion: tls.VersionTLS13}
-	conn, e := (&tls.Dialer{Config: cfg, NetDialer: &net.Dialer{Timeout: 5 * time.Second}}).DialContext(ctx, "tcp", addr)
+	conn, e := dialTLS(ctx, addr, device, cfg)
 	if e != nil {
 		return nil, e
 	}
@@ -247,7 +273,7 @@ func Pair(ctx context.Context, addr string, raw []byte) (*Session, error) {
 	child, cancel := context.WithTimeout(ctx, f.Profile.Duration)
 	deadline, _ := child.Deadline()
 	conn.SetDeadline(deadline)
-	s := &Session{ctx: child, cancel: cancel, address: addr, control: conn, config: cfg, key: f.Token, cred: credential{ID: f.ID}, Profile: f.Profile, budget: NewBudget(f.Profile.Bytes), closed: make(chan struct{})}
+	s := &Session{ctx: child, cancel: cancel, device: device, address: addr, control: conn, config: cfg, key: f.Token, cred: credential{ID: f.ID}, Profile: f.Profile, budget: NewBudget(f.Profile.Bytes), closed: make(chan struct{})}
 	s.budget.until = deadline
 	go func() { <-child.Done(); conn.Close(); close(s.closed) }()
 	return s, nil

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
@@ -23,6 +24,9 @@ var checks = map[string]string{
 }
 
 func Diagnose(ctx context.Context, o CollectOptions) (report.Envelope, error) {
+	return diagnoseWithPath(ctx, o, nil)
+}
+func diagnoseWithPath(ctx context.Context, o CollectOptions, path *system.Path) (report.Envelope, error) {
 	var s system.Snapshot
 	var err error
 	if o.Replay != "" {
@@ -32,6 +36,8 @@ func Diagnose(ctx context.Context, o CollectOptions) (report.Envelope, error) {
 		}
 		defer f.Close()
 		s, err = system.Decode(f)
+	} else if path != nil && o.Root == "" && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") {
+		s = system.Snapshot{Schema: 1, Start: time.Now().UTC(), End: time.Now().UTC()}
 	} else {
 		if o.Root == "" && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") {
 			return report.Envelope{}, fmt.Errorf("live: linux/amd64; --replay FILE")
@@ -40,6 +46,9 @@ func Diagnose(ctx context.Context, o CollectOptions) (report.Envelope, error) {
 	}
 	if err != nil {
 		return report.Envelope{}, err
+	}
+	if path != nil {
+		s.Paths = append(s.Paths, *path)
 	}
 	r := report.Result{Snapshot: s, Findings: []diagnose.Finding{}, Missing: []string{}}
 	layers := checks[o.Check]

@@ -2,7 +2,7 @@ package benchmark
 
 import (
 	"context"
-	"crypto/tls"
+
 	"fmt"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 	"io"
@@ -24,6 +24,7 @@ type Sample struct {
 	Bytes                   uint64
 	Duration, Warmup        time.Duration
 	BPS                     float64
+	Resume                  Latency
 	RTT, Loaded, Connect    Latency
 	Loss                    PacketLoss
 	Status, Reason          string
@@ -99,7 +100,7 @@ func send(ctx context.Context, c net.Conn, n, rate, flows uint64) error {
 }
 func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, ready chan<- error) (uint64, time.Duration, error) {
 	elapsed := stopwatch()
-	conn, e := (&tls.Dialer{Config: s.config}).DialContext(ctx, "tcp", s.address)
+	conn, e := dialTLS(ctx, s.address, s.device, s.config)
 	if e != nil {
 		ready <- e
 		return 0, 0, e
@@ -161,12 +162,17 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 	if e := ctx.Err(); e != nil {
 		return sample, e
 	}
-	dst := netip.MustParseAddrPort(s.address).Addr()
-	path, e := system.Route(ctx, dst)
+	ap := netip.MustParseAddrPort(s.address)
+	dst := ap.Addr()
+	protocol := "tcp"
+	if r.Direction == "udp" {
+		protocol = "udp"
+	}
+	path, e := system.TransportRoute(ctx, protocol, ap)
 	if e != nil {
 		return sample, e
 	}
-	if !dst.IsLoopback() && system.VerifyPath(path, r.Device) != nil {
+	if !dst.IsLoopback() && (system.VerifyPath(path, r.Device) != nil || r.Device != s.device) {
 		return sample, fmt.Errorf("route not authorized")
 	}
 	if r.Direction == "udp" {
@@ -174,7 +180,7 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		if e != nil {
 			return sample, e
 		}
-		after, e := system.Route(ctx, dst)
+		after, e := system.TransportRoute(ctx, protocol, ap)
 		if e != nil || !path.SameRoute(after) {
 			return sample, fmt.Errorf("UDP route changed")
 		}
@@ -255,7 +261,7 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		sample.Bytes += res.n
 		sample.Warmup = max(sample.Warmup, res.warm)
 	}
-	after, e := system.Route(ctx, dst)
+	after, e := system.TransportRoute(ctx, protocol, ap)
 	if e != nil || !path.SameRoute(after) {
 		return sample, fmt.Errorf("path changed")
 	}
@@ -265,9 +271,16 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 	return sample, nil
 }
 func (s *Session) Echo(ctx context.Context, count int, interval time.Duration) (Latency, error) {
+	return s.echoUntil(ctx, count, interval, s.budget.until)
+}
+func echoFits(left, interval, last time.Duration) bool { return left > interval+last }
+func (s *Session) echoUntil(ctx context.Context, count int, interval time.Duration, until time.Time) (Latency, error) {
 	var times []time.Duration
 	for i := range count {
 		if i > 0 {
+			if !echoFits(time.Until(until), interval, times[i-1]) {
+				break
+			}
 			if e := sleep(ctx, interval); e != nil {
 				return Statistics(times, i), e
 			}
@@ -284,7 +297,7 @@ func (s *Session) Echo(ctx context.Context, count int, interval time.Duration) (
 		}
 		times = append(times, time.Since(begin))
 	}
-	return Statistics(times, count), nil
+	return Statistics(times, len(times)), nil
 }
 func minTime(a, b time.Time) time.Time {
 	if a.Before(b) {

@@ -141,6 +141,9 @@ func (s *Store) step(ctx context.Context, id ID, op tuning.Operation, persistent
 	return s.Record(id, en)
 }
 
+func validTarget(sp tuning.Spec, op tuning.Operation) bool {
+	return sp.Valid(op.Target) || op.Restore != "" && op.Key == "dpd" && op.Target == "0"
+}
 func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error) {
 	if len(p.Operations) == 0 {
 		return "", nil
@@ -162,8 +165,24 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 	}
 	for _, op := range p.Operations {
 		sp, ok := tuning.Lookup(op.Key)
-		if !ok || sp.Kind != op.Kind || !sp.Valid(op.Target) || op.Activation != sp.Activation || op.Risk != sp.Risk {
+		if !ok || sp.Kind != op.Kind || !validTarget(sp, op) || op.Activation != sp.Activation || op.Risk != sp.Risk {
 			return "", ErrIntegrity
+		}
+		if !sp.Valid(op.Target) {
+			snap, err := s.LoadSnapshot(ID(op.Restore))
+			if err != nil {
+				return "", err
+			}
+			found := false
+			for _, original := range snap.Operations {
+				if original.Identity() == op.Identity() && original.Before == op.Target {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return "", ErrIntegrity
+			}
 		}
 		if op.Activation == "restart" && !o.AllowRestart || !o.AlternateAccess && (op.Kind != "sysctl" || op.Risk != "low") || o.AutoConfirm && (sp.Explicit || op.Risk != "low" || op.Activation == "new-connection" || op.Kind == "sysctl") {
 			return "", ErrAuthorization

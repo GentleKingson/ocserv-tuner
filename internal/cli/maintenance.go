@@ -16,5 +16,5 @@ func maintenance(ctx context.Context, cmd string, o packageOptions) (any, error)
 	if o.retain || !o.yes || o.dry {
 		return "Retain ocserv, accounts, history and executable for recovery", nil
 	}
-	return "Retain ocserv, accounts and history", installer.Uninstall(ctx, o.restore)
+	return "Retain ocserv, accounts and history", installer.UninstallWithRestart(ctx, o.restore, o.allow)
 }

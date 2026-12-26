@@ -33,7 +33,7 @@ func Inspect(ctx context.Context, instances []system.Instance) (Inventory, error
 			v.Installed = i.Installed
 			v.Source = "detected"
 		}
-		if strings.HasPrefix(i.Service, "ocserv-tuner-") {
+		if ocserv.TunerUnit(i.Service) {
 			continue
 		}
 		if i.Service == "" && i.Installed != "" && !i.Active {

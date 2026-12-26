@@ -6,7 +6,15 @@ import (
 	"time"
 )
 
+type Group struct {
+	Direction   string
+	Flows       int
+	BPS, Spread float64
+}
 type Summary struct {
+	Groups                                               []Group
+	ResumeMS                                             float64
+	LoadedValid, LossValid, ResumeValid                  bool
 	Samples                                              []Sample
 	Complete                                             bool
 	Outer, Engine, Device, Target, Path, Direction, Load string
@@ -33,7 +41,13 @@ func median(x []float64) float64 {
 }
 func Summarize(samples []Sample) Summary {
 	s := Summary{Samples: samples, Complete: len(samples) > 0, Engine: "native"}
-	var rates, tail, loss, cpu, jitter, loaded []float64
+	var rates, tail, loss, cpu, jitter, loaded, resume []float64
+	type key struct {
+		direction string
+		flows     int
+	}
+	groups := map[key][]float64{}
+	var order []key
 	for _, v := range samples {
 		r := v.Round
 		if v.Status != "complete" || v.Duration <= 0 || r.Direction != "udp" && (v.Warmup <= 0 || v.Bytes != r.Bytes) || len(samples) > 0 && r.Outer != samples[0].Round.Outer {
@@ -50,6 +64,11 @@ func Summarize(samples []Sample) Summary {
 		s.Duration += r.Duration
 		if v.BPS > 0 && r.Direction != "udp" {
 			rates = append(rates, v.BPS)
+			k := key{r.Direction, r.Flows}
+			if groups[k] == nil {
+				order = append(order, k)
+			}
+			groups[k] = append(groups[k], v.BPS)
 		}
 		if v.RTT.Count >= 20 {
 			tail = append(tail, v.RTT.P95)
@@ -61,10 +80,25 @@ func Summarize(samples []Sample) Summary {
 		if v.Client.CPU != nil {
 			cpu = append(cpu, *v.Client.CPU)
 		}
-		if v.Loaded.Count >= 20 {
+		if v.Resume.Count > 0 {
+			resume = append(resume, v.Resume.P50)
+		}
+		if v.Loaded.Count >= 20 && v.RTT.Count >= 20 {
 			loaded = append(loaded, v.Loaded.P50-v.RTT.P50)
 		}
 	}
+	for _, k := range order {
+		x := groups[k]
+		mid := median(x)
+		for i := range x {
+			x[i] = math.Abs(x[i] - mid)
+		}
+		s.Groups = append(s.Groups, Group{k.direction, k.flows, mid, median(x)})
+	}
+	s.ResumeMS = median(resume)
+	s.ResumeValid = len(resume) > 0
+	s.LoadedValid = len(loaded) > 0
+	s.LossValid = len(loss) > 0
 	s.BPS = median(rates)
 	s.P95 = median(tail)
 	s.Jitter = median(jitter)
@@ -94,6 +128,9 @@ func Compare(a, b Summary, mode string) Comparison {
 		if b.ExpectedDTLS && r.Outer == "TLS" && y.Round.Outer == "DTLS" {
 			r.Outer = y.Round.Outer
 		}
+		if (x.Loaded.Count >= 20 && x.RTT.Count >= 20) != (y.Loaded.Count >= 20 && y.RTT.Count >= 20) || (x.RTT.Count >= 20) != (y.RTT.Count >= 20) || (x.Loss.Sent > 0) != (y.Loss.Sent > 0) || (x.Resume.Count > 0) != (y.Resume.Count > 0) {
+			return c
+		}
 		if r != y.Round || x.Status != y.Status {
 			return c
 		}
@@ -109,6 +146,12 @@ func Compare(a, b Summary, mode string) Comparison {
 	if a.Loss > 0 {
 		percent := 100 * c.LossPoints / a.Loss
 		c.LossPercent = &percent
+	}
+	if mode == "stability" && !(a.ResumeValid && b.ResumeValid || a.LossValid && b.LossValid || a.Loss > 0 && b.Loss > 0) {
+		return c
+	}
+	if mode == "throughput" && (a.BPS <= 0 || b.BPS <= 0) {
+		return c
 	}
 	if a.BPS == 0 && a.P95 == 0 && a.Loss == 0 && a.Loaded == 0 {
 		return c
@@ -126,8 +169,25 @@ func Compare(a, b Summary, mode string) Comparison {
 		}
 	}
 	balanced := mode == "balanced" || mode == "auto"
-	check(b.BPS-a.BPS, max(.05*a.BPS, a.Spread+b.Spread), balanced || mode == "throughput")
-	check(a.Loaded-b.Loaded, max(5, .1*a.Loaded), balanced || mode == "latency")
+	if len(a.Groups) != len(b.Groups) {
+		return c
+	}
+	if len(a.Groups) == 0 {
+		check(b.BPS-a.BPS, max(.05*a.BPS, a.Spread+b.Spread), balanced || mode == "throughput")
+	}
+	for i, x := range a.Groups {
+		y := b.Groups[i]
+		if x.Direction != y.Direction || x.Flows != y.Flows {
+			return c
+		}
+		check(y.BPS-x.BPS, max(.05*x.BPS, x.Spread+y.Spread), balanced || mode == "throughput")
+	}
+	if a.ResumeValid && b.ResumeValid {
+		check(a.ResumeMS-b.ResumeMS, max(5, .1*a.ResumeMS), mode == "stability")
+	}
+	if a.LoadedValid && b.LoadedValid {
+		check(a.Loaded-b.Loaded, max(5, .1*a.Loaded), balanced || mode == "latency")
+	}
 	if a.P95 > 0 && b.P95 > 0 {
 		check(a.P95-b.P95, .1*a.P95, mode == "latency")
 	}

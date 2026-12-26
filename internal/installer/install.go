@@ -9,7 +9,9 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
+	"time"
 )
 
 func Maintenance(fn func() error) error {
@@ -67,17 +69,22 @@ func execute(ctx context.Context, p PackagePlan) (err error) {
 		_, e = apt(ctx, r, false)
 		return e
 	}
-	if r.Downgrade {
-		if e = recoveryCheck(ctx, Record{Version: r.Artifact.Version, File: r.File, SHA256: r.Artifact.SHA256}, Config); e != nil {
-			return e
-		}
-	}
+	var expected []string
 	if !fresh {
 		if len(current.Affected) != 1 || current.Affected[0].Config != Config {
 			return fmt.Errorf("shared or custom instance requires manual maintenance")
 		}
+		if e = precheck(ctx, r, system.Exec); e != nil {
+			return e
+		}
+		if current.Affected[0].Active {
+			expected, e = listeners(ctx, system.Exec)
+			if e != nil {
+				return e
+			}
+		}
 		if !r.Downgrade {
-			if e = backup(current); e != nil {
+			if e = backup(ctx, current); e != nil {
 				return e
 			}
 		}
@@ -127,9 +134,49 @@ func execute(ctx context.Context, p PackagePlan) (err error) {
 			return fmt.Errorf("configuration invalid, no further restart: %w", e)
 		}
 	}
+	if len(expected) > 0 {
+		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		for {
+			actual, err := listeners(wait, system.Exec)
+			if err == nil && slices.Equal(actual, expected) {
+				break
+			}
+			select {
+			case <-wait.Done():
+				return fmt.Errorf("service degraded, expected %v got %v: %w", expected, actual, errors.Join(err, wait.Err()))
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+	}
 	return os.Remove(Root + "/pending.json")
 }
-func backup(inv Inventory) error {
+func listeners(ctx context.Context, run system.Command) ([]string, error) {
+	state, e := run(ctx, "systemctl", "show", "ocserv.service", "--value", "-p", "ActiveState")
+	if e != nil {
+		return nil, e
+	}
+	if strings.TrimSpace(string(state)) != "active" {
+		return nil, fmt.Errorf("ocserv is not active")
+	}
+	b, e := run(ctx, "ss", "-H", "-lnptu")
+	if e != nil {
+		return nil, e
+	}
+	var out []string
+	for line := range strings.SplitSeq(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 5 && strings.Contains(line, "\"ocserv\"") {
+			out = append(out, f[0]+" "+f[4])
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("ocserv listeners missing")
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+func backup(ctx context.Context, inv Inventory) error {
 	b, e := os.ReadFile(Config)
 	if e != nil {
 		return e
@@ -146,5 +193,9 @@ func backup(inv Inventory) error {
 	} else if e != nil {
 		return e
 	}
-	return save(Root+"/previous-source.json", rec)
+	var cached Record
+	if json.Unmarshal(rec, &cached) != nil || !cached.matches(inv) || Verify(ctx, Artifact{Version: cached.Version, SHA256: cached.SHA256}, cached.File) != nil {
+		cached = Record{}
+	}
+	return writeJSON(Root+"/previous-source.json", cached)
 }

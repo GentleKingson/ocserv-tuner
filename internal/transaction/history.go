@@ -97,6 +97,24 @@ func (s *Store) Manual(ctx context.Context) (ID, error) {
 	return b.ID, s.SaveSnapshot(b)
 }
 
+func persistentMatch(img FileImage, op tuning.Operation, strict bool) (bool, error) {
+	now, e := Capture(img.Path)
+	if e != nil {
+		return false, e
+	}
+	if now.Path != img.Path {
+		return false, ErrDrift
+	}
+	before, oldErr := ocserv.Value(img.Data, "", op.Key)
+	current, curErr := ocserv.Value(now.Data, "", op.Key)
+	if (oldErr == nil) == (curErr == nil) && before == current {
+		return true, nil
+	}
+	if strict && current != op.Target {
+		return false, ErrDrift
+	}
+	return false, nil
+}
 func (s *Store) RestorePlan(ctx context.Context, id ID, drift bool) (tuning.Plan, error) {
 	p := tuning.Plan{Schema: 1, Tool: report.Version, Rules: 1, BootID: boot(), RequiredChecks: []string{"service", "routes", "listeners", "readback"}}
 	snap, e := s.LoadSnapshot(id)
@@ -115,10 +133,19 @@ func (s *Store) RestorePlan(ctx context.Context, id ID, drift bool) (tuning.Plan
 		if drift {
 			target = op.Target
 		}
-		if now == target {
+		same := true
+		if op.Kind == "sysctl" && !drift {
+			if img, ok := snap.Images[op.Identity()]; ok {
+				same, e = persistentMatch(img, op, !snap.Manual && id != "baseline")
+				if e != nil {
+					return p, e
+				}
+			}
+		}
+		if now == target && same {
 			continue
 		}
-		if !drift && !snap.Manual && id != "baseline" && now != op.Target {
+		if !drift && !snap.Manual && id != "baseline" && now != op.Target && now != target {
 			return p, ErrDrift
 		}
 		op.Restore = string(id)

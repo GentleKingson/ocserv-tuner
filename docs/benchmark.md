@@ -14,9 +14,9 @@ ocserv-tuner benchmark serve --bind 10.78.0.1 --credential-file /run/tuner-pair 
 ocserv-tuner-client connect 10.78.0.1:43210 --credential-file ./pair --interface tun0 --yes
 ```
 
-凭据五分钟内一次兑换。客户端副本用完立即删除。默认 Quick 5 MiB，Standard 256 MiB，Full 1 GiB，Stability 100 MiB。服务端 --preset 使用小写，客户端 --max-bytes 默认 5242880。更大额度须在客户端显式提高。限额是测试载荷，不含握手和隧道开销。--rate 为 bit/s，Full 使用该上限测试 UDP Echo。--outer TLS 或 DTLS 用于记录已由 OpenConnect 核对的协议，默认为 unknown。
+凭据五分钟内一次兑换。客户端副本用完立即删除。默认 Quick 5 MiB，Standard 256 MiB，Full 1 GiB，Stability 64 KiB（空闲后测试恢复时延和小流量传输）。服务端 --preset 使用小写，客户端 --max-bytes 默认 5242880。更大额度须在客户端显式提高。限额是测试载荷，不含握手和隧道开销。--rate 为 bit/s，Full 使用该上限测试 UDP Echo。--outer TLS 或 DTLS 用于记录已由 OpenConnect 核对的协议，默认为 unknown。
 
-默认 B 走隧道。A 公网直连要求服务端 --path A --direct，客户端也须 --direct。C 和 D 分别在 VPN 端与服务器对同一个受控目标运行 benchmark --target IP:PORT --yes，C 另加 --path C --interface tun0。无目标时仅被动观测。diagnose --deep 要求指定目标并用 --yes 同意。iperf3 仅用于已隔离端点，通过 --engine iperf3 --direction download 或 upload 选择。
+默认 B 走隧道。A 公网直连要求服务端 --path A --direct，客户端也须 --direct。C 和 D 分别在 VPN 端与服务器对同一个受控目标运行 benchmark --target IP:PORT --yes，C 另加 --path C --interface tun0。无目标时仅被动观测。diagnose --deep 要求指定目标并用 --yes 同意。Quick 按剩余时间缩短采样，报告记录实际次数。Full 深度诊断在 Linux 上会额外发送小包 ICMP 和两次大包 DF 探测，指定速率时跳过无法限速的探测。iperf3 仅用于已隔离端点，通过 --engine iperf3 --direction download 或 upload 选择。
 
 Linux 报告中的 Samples[].Client 记录每次传输期间的客户端指标，Server 记录配对后整个会话的服务端指标。CPU 是主机忙碌时间占比，Retrans 是所在网络命名空间的 TCP 重传段增量。其他业务也会影响这两个值。计数器缺失、重置或 CPU 采样间隔过短时，相应字段显示 null。
 

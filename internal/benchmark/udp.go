@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
 	"net"
 	"net/netip"
 	"time"
@@ -129,10 +130,15 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 		return sample, errFrame
 	}
 	if s.udp == nil {
-		c, e := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(s.address)))
+		p, e := system.TransportRoute(ctx, "udp", netip.MustParseAddrPort(s.address))
 		if e != nil {
 			return sample, e
 		}
+		conn, e := p.Dial(ctx, "udp", s.address, s.device)
+		if e != nil {
+			return sample, e
+		}
+		c := conn.(*net.UDPConn)
 		s.udp = c
 		context.AfterFunc(s.ctx, func() { c.Close() })
 	}
@@ -191,6 +197,37 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 	sentAt := make(map[uint64]time.Duration)
 	replies := make(map[uint64]bool)
 	buffer := make([]byte, size)
+	type arrival struct {
+		seq uint64
+		at  time.Duration
+		err error
+	}
+	arrivals := make(chan arrival, count)
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	if e := c.SetReadDeadline(s.budget.until); e != nil {
+		return sample, e
+	}
+	go func() {
+		defer close(stopped)
+		buf := make([]byte, size+1)
+		for {
+			n, e := c.Read(buf)
+			at := elapsed()
+			if e == nil && (n != size || buf[40] != 6 || !validTag(s.key, buf[:n])) {
+				continue
+			}
+			select {
+			case arrivals <- arrival{binary.BigEndian.Uint64(buf[32:]), at, e}:
+			case <-done:
+				return
+			}
+			if e != nil {
+				return
+			}
+		}
+	}()
+	defer func() { close(done); c.SetReadDeadline(time.Now()); <-stopped }()
 	for index, pct := range []uint64{10, 25, 50, 75, 90, 100} {
 		delay, e := Estimate(cost, max(1, r.Rate*pct/100))
 		if e != nil {
@@ -217,19 +254,21 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 			}
 			sent++
 		}
-		c.SetReadDeadline(minTime(time.Now().Add(500*time.Millisecond), s.budget.until))
+		timeout := time.After(500 * time.Millisecond)
+	collect:
 		for uint64(len(replies)) < sent {
-			n, e := c.Read(buffer)
-			if e != nil {
-				if timeout, ok := e.(net.Error); ok && timeout.Timeout() {
-					break
-				}
-				return sample, e
+			var a arrival
+			select {
+			case a = <-arrivals:
+			case <-timeout:
+				break collect
+			case <-ctx.Done():
+				return sample, ctx.Err()
 			}
-			if n != size || buffer[40] != 6 || !validTag(s.key, buffer) {
-				continue
+			if a.err != nil {
+				return sample, a.err
 			}
-			seq := binary.BigEndian.Uint64(buffer[32:])
+			seq := a.seq
 			when, ok := sentAt[seq]
 			if !ok {
 				continue
@@ -239,7 +278,7 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 				continue
 			}
 			replies[seq] = true
-			times = append(times, elapsed()-when)
+			times = append(times, a.at-when)
 			sample.Bytes += uint64(size)
 		}
 		if sent-uint64(len(replies)) > sent/20 {

@@ -33,7 +33,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		return 2
 	}
 	fail := func(err error) int { fmt.Fprintln(stderr, err); return 12 }
-	route, e := system.Route(ctx, addr.Addr())
+	route, e := system.TransportRoute(ctx, "tcp", addr)
 	if e != nil {
 		return fail(e)
 	}
@@ -54,7 +54,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if e != nil {
 		return fail(e)
 	}
-	c, e := benchmark.Pair(ctx, args[1], raw)
+	c, e := benchmark.PairOn(ctx, args[1], raw, *dev)
 	clear(raw)
 	if e != nil {
 		return fail(e)
@@ -69,7 +69,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if e != nil {
 		return fail(e)
 	}
-	after, e := system.Route(ctx, addr.Addr())
+	after, e := system.TransportRoute(ctx, "tcp", addr)
 	if e != nil || !route.SameRoute(after) {
 		return fail(fmt.Errorf("route changed"))
 	}

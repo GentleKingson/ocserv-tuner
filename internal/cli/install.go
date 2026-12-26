@@ -64,7 +64,7 @@ func options(args []string, out io.Writer) (packageOptions, error) {
 		{"domain", &o.d.Domain},
 		{"cert", &o.d.Cert},
 		{"key", &o.d.Key},
-		{"ca", &o.d.CA},
+		{"ca", &o.d.CA}, {"server-ca", &o.d.ServerCA},
 		{"auth", &o.d.Auth},
 		{"account", &o.d.Account},
 		{"pool", &o.d.Pool},
@@ -232,7 +232,7 @@ func install(ctx context.Context, o packageOptions, in io.Reader, out io.Writer)
 		if e != nil {
 			return v, e
 		}
-		if prev.Version != v.Installed || len(v.Affected) != 1 || v.Affected[0].Active || v.Affected[0].Config != prev.Config {
+		if prev.Version != v.Installed || len(v.Affected) != 1 || v.Affected[0].Active && !prev.Applied || v.Affected[0].Config != prev.Config {
 			return v, fmt.Errorf("installation changed or active")
 		}
 		d = prev
@@ -240,7 +240,7 @@ func install(ctx context.Context, o packageOptions, in io.Reader, out io.Writer)
 		d.Start = o.d.Start
 		d.Enable = o.d.Enable
 		d.Verified = o.d.Verified
-		for field, val := range map[*string]string{&d.Domain: o.d.Domain, &d.Cert: o.d.Cert, &d.Key: o.d.Key, &d.CA: o.d.CA, &d.Auth: o.d.Auth, &d.DNS: o.d.DNS, &d.Pool: o.d.Pool, &d.Routes: o.d.Routes, &d.IPv6: o.d.IPv6, &d.Exclude: o.d.Exclude} {
+		for field, val := range map[*string]string{&d.Domain: o.d.Domain, &d.Cert: o.d.Cert, &d.Key: o.d.Key, &d.CA: o.d.CA, &d.ServerCA: o.d.ServerCA, &d.Auth: o.d.Auth, &d.DNS: o.d.DNS, &d.Pool: o.d.Pool, &d.Routes: o.d.Routes, &d.IPv6: o.d.IPv6, &d.Exclude: o.d.Exclude} {
 			if val != "" {
 				*field = val
 			}
@@ -250,6 +250,16 @@ func install(ctx context.Context, o packageOptions, in io.Reader, out io.Writer)
 		}
 		if o.d.MTU != 0 {
 			d.MTU = o.d.MTU
+		}
+		if prev.Applied {
+			prev.Start, prev.Enable, prev.Verified, prev.Account = d.Start, d.Enable, d.Verified, d.Account
+			if d != prev {
+				return v, fmt.Errorf("configuration already applied, resume activation without configuration changes")
+			}
+			if o.dry || !o.yes {
+				return d, nil
+			}
+			return finishInstall(ctx, d)
 		}
 		if o.dry || !o.yes && !interactive {
 			return d, nil
@@ -318,7 +328,7 @@ func install(ctx context.Context, o packageOptions, in io.Reader, out io.Writer)
 		}{{"5 Domain", "5 域名", &d.Domain},
 			{"Certificate", "证书", &d.Cert},
 			{"Private key path", "私钥路径", &d.Key},
-			{"6 Authentication", "6 认证", &d.Auth},
+			{"6 Authentication", "6 认证", &d.Auth}, {"Server CA (optional)", "服务器 CA（可选）", &d.ServerCA}, {"Client CA (certificate auth)", "客户端 CA（证书认证）", &d.CA},
 			{"Account", "账户", &d.Account},
 			{"7 VPN pool", "7 地址池", &d.Pool},
 			{"DNS", "DNS", &d.DNS},
@@ -363,6 +373,9 @@ func install(ctx context.Context, o packageOptions, in io.Reader, out io.Writer)
 		return nil, e
 	}
 	d.Digest = saved.Digest
+	return finishInstall(ctx, d)
+}
+func finishInstall(ctx context.Context, d installer.Draft) (any, error) {
 	result, e := installer.Configure(ctx, d)
 	if e == nil {
 		e = os.Remove(installer.DraftPath)

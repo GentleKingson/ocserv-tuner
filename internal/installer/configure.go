@@ -15,6 +15,9 @@ import (
 )
 
 type Draft struct {
+	ServerCA, Candidate                                                                    string
+	NeedStart, NeedEnable                                                                  bool
+	Applied                                                                                bool `json:"-"`
 	Schema, Step                                                                           int
 	Version, Config, Digest, Domain, Cert, Key, CA, Auth, Pool, IPv6, DNS, Routes, Exclude string
 	Port, MTU                                                                              int
@@ -141,6 +144,15 @@ func Configure(ctx context.Context, d Draft) (Readiness, error) {
 		if e != nil {
 			return e
 		}
+		if d.Applied {
+			if checksum(before.Data) != d.Candidate {
+				return transaction.ErrDrift
+			}
+			if d.NeedStart && !d.Start || d.NeedEnable && !d.Enable {
+				return fmt.Errorf("repeat requested --start / --enable to resume activation")
+			}
+			return activate(ctx, d, &result)
+		}
 		if checksum(before.Data) != d.Digest {
 			return transaction.ErrDrift
 		}
@@ -169,24 +181,41 @@ func Configure(ctx context.Context, d Draft) (Readiness, error) {
 		if e = save(Root+"/original.conf", before.Data); e != nil {
 			return e
 		}
+		d.Candidate = checksum(b)
+		d.NeedStart, d.NeedEnable = d.Start, d.Enable
+		d.Step = 8
+		if e = SaveDraft(DraftPath, d); e != nil {
+			return e
+		}
 		if e = transaction.Replace(Config, before, b); e != nil {
 			return e
 		}
-		if d.Start {
-			if e = ctl(ctx, "start", "ocserv.service"); e != nil {
-				return e
-			}
-			if e = waitListeners(ctx, d.Port, system.Exec); e != nil {
-				return e
-			}
-		}
-		if d.Enable {
-			if e = ctl(ctx, "enable", "ocserv.service"); e != nil {
-				return e
-			}
-		}
-		result = readiness(d.Start, d.Verified)
-		return nil
+		return activate(ctx, d, &result)
 	})
 	return result, e
+}
+func activate(ctx context.Context, d Draft, result *Readiness) error {
+	state, e := property(ctx, "ActiveState")
+	if e != nil {
+		return e
+	}
+	running := state == "active"
+	if d.Start && !running {
+		if e = ctl(ctx, "start", "ocserv.service"); e != nil {
+			return e
+		}
+		running = true
+	}
+	if running {
+		if e = waitListeners(ctx, d.Port, system.Exec); e != nil {
+			return e
+		}
+	}
+	if d.Enable {
+		if e = ctl(ctx, "enable", "ocserv.service"); e != nil {
+			return e
+		}
+	}
+	*result = readiness(running, d.Verified)
+	return nil
 }

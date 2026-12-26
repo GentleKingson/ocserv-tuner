@@ -23,7 +23,7 @@ type Result struct {
 
 // Shared reports keep aggregate evidence only. File names, paths, labels,
 // third-party diagnostics and arbitrary keys can contain personal data.
-func share(r Result) Result {
+func Share(r Result) Result {
 	s := r.Snapshot
 	r.Snapshot = system.Snapshot{Schema: s.Schema, Start: s.Start, End: s.End, Host: system.HostInfo{Arch: s.Host.Arch}}
 	r.Findings = append([]diagnose.Finding{}, r.Findings...)
@@ -62,7 +62,7 @@ func Render(w io.Writer, e Envelope, format string, redact bool) error {
 		return fmt.Errorf("invalid diagnostic payload")
 	}
 	if redact {
-		r = share(r)
+		r = Share(r)
 		e.Data = r
 	}
 	if format == "json" {

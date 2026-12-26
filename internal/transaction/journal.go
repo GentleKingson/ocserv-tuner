@@ -76,14 +76,15 @@ func (s *Store) Record(id ID, op Entry) error {
 			}
 		}
 	}
-	if op.Stage == "prepared" {
-		// Publish the required sequence before any possible external mutation.
-		if e = save(filepath.Join(s.dir(id), "required.json"), n+1); e != nil {
-			return e
-		}
-	}
 	op.Time = time.Now().UTC()
-	return save(filepath.Join(dir, fmt.Sprintf("%08d.json", n+1)), op)
+	// Publish the undo image first. Execute only runs once both writes are durable.
+	if e = save(filepath.Join(dir, fmt.Sprintf("%08d.json", n+1)), op); e != nil {
+		return e
+	}
+	if op.Stage == "prepared" {
+		return save(filepath.Join(s.dir(id), "required.json"), n+1)
+	}
+	return nil
 }
 
 func (s *Store) Entries(id ID) ([]Entry, error) {
@@ -113,6 +114,11 @@ func (s *Store) Entries(id ID) ([]Entry, error) {
 	e = load(filepath.Join(s.dir(id), "required.json"), &required)
 	if e != nil && !os.IsNotExist(e) {
 		return nil, e
+	}
+	// An older writer could publish the next marker before the undo image.
+	// Recover the intact prefix, but never certify a truncated log as complete.
+	if required == len(entries)+1 {
+		return entries, ErrIntegrity
 	}
 	if required > len(entries) || required < 0 || required > 0 && entries[required-1].Stage != "prepared" {
 		return nil, ErrIntegrity

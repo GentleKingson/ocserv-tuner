@@ -4,12 +4,33 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/GentleKingson/ocserv-tuner/internal/benchmark"
+	"github.com/GentleKingson/ocserv-tuner/internal/report"
 	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
+func shareBenchmark(env report.Envelope) report.Envelope {
+	switch v := env.Data.(type) {
+	case benchmark.Sample:
+		v.Round.Target, v.Round.Device = "", ""
+		env.Data = v
+	case benchmark.Comparison:
+		for _, s := range []*benchmark.Summary{&v.Before, &v.After} {
+			s.Target, s.Device = "", ""
+			s.Samples = slices.Clone(s.Samples)
+			for i := range s.Samples {
+				s.Samples[i].Round.Target, s.Samples[i].Round.Device = "", ""
+			}
+		}
+		env.Data = v
+	case report.Result:
+		env.Data = report.Share(v)
+	}
+	return env
+}
 func SaveBenchmark(root string, c benchmark.Comparison) error {
 	if !reportID(c.ID) {
 		return fmt.Errorf("invalid report ID")

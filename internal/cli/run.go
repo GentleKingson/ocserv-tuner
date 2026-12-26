@@ -14,6 +14,7 @@ import (
 
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
 
 const (
@@ -94,6 +95,9 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		}
 	}
 	fail := func(code int, err error) int {
+		if *redact && (command == "benchmark" || *deep || bo.compare) {
+			err = fmt.Errorf("measurement failed (redacted)")
+		}
 		if *machine || *format == "json" || jsonRequested {
 			e := report.New(command, nil)
 			e.Status = "error"
@@ -169,12 +173,15 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return fail(transactionCode(env, e), e)
 		}
 		env.Command = command
+		if *redact {
+			env = shareBenchmark(env)
+		}
 		if e = outputTransaction(out, env, *machine); e != nil {
 			return Failure
 		}
 		return transactionCode(env, nil)
 	}
-	if !*help && (command == "benchmark" || command == "diagnose" && *deep) {
+	if !*help && command == "benchmark" {
 		bo.yes = tf.opts.Authorized
 		bo.mode = pf.mode
 		if bo.mode == "" {
@@ -191,6 +198,9 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			return fail(transactionCode(env, e), e)
 		}
 		env.Command = command
+		if *redact {
+			env = shareBenchmark(env)
+		}
 		if sub == "export" && !*machine {
 			_, e = fmt.Fprint(out, env.Data)
 		} else {
@@ -268,7 +278,19 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		if command == "status" {
 			o.Quick = true
 		}
-		e, err := Diagnose(ctx, o)
+		var path *system.Path
+		if command == "diagnose" && *deep {
+			bo.yes = tf.opts.Authorized
+			if !bo.yes || bo.target == "" || bo.compare || fs.NArg() != 0 || o.Replay != "" {
+				return fail(Invalid, errArgs)
+			}
+			observed, err := bo.observe(ctx)
+			if err != nil {
+				return fail(transactionCode(report.Envelope{}, err), err)
+			}
+			path = &observed
+		}
+		e, err := diagnoseWithPath(ctx, o, path)
 		if err != nil {
 			code := Failure
 			if errors.Is(err, os.ErrPermission) {

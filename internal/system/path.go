@@ -21,6 +21,10 @@ func Route(ctx context.Context, dst netip.Addr) (Path, error) {
 	}
 	src := c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
 	c.Close()
+	return sourcePath(ctx, dst, src)
+}
+func sourcePath(ctx context.Context, dst, src netip.Addr) (Path, error) {
+	var p Path
 	devices, e := net.Interfaces()
 	if e != nil {
 		return p, e

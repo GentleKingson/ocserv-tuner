@@ -181,7 +181,22 @@ func canRemove(queue, dependency bool) error {
 	}
 	return nil
 }
+func ownedGuard(raw string) bool {
+	var lines []string
+	for line := range strings.SplitSeq(raw, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n") == "[Unit]\nAfter=ocserv-tuner-recovery.service\n[Service]\nExecStartPre=/usr/local/sbin/ocserv-tuner recover --startup-check ocserv.service"
+}
+func restoreOptions(allow bool) (transaction.Adapter, transaction.Options) {
+	return transaction.Adapter{Root: "/", Run: system.Exec, AllowRestart: allow}, transaction.Options{Authorized: true, AlternateAccess: true, AllowRestart: allow}
+}
 func Uninstall(ctx context.Context, restore bool) error {
+	return UninstallWithRestart(ctx, restore, false)
+}
+func UninstallWithRestart(ctx context.Context, restore, allow bool) error {
 	if e := standalone(ctx); e != nil {
 		return e
 	}
@@ -195,8 +210,9 @@ func Uninstall(ctx context.Context, restore bool) error {
 			return e
 		}
 		if len(p.Operations) > 0 {
-			s.Runtime = transaction.Adapter{Root: "/", Run: system.Exec}.Runtime()
-			id, e := s.Apply(ctx, p, transaction.Options{Authorized: true, AlternateAccess: true})
+			a, o := restoreOptions(allow)
+			s.Runtime = a.Runtime()
+			id, e := s.Apply(ctx, p, o)
 			if e != nil {
 				return e
 			}
@@ -230,7 +246,7 @@ func Uninstall(ctx context.Context, restore bool) error {
 			owned[path] = true
 		}
 		guard := dir + "ocserv.service.d/80-ocserv-tuner-guard.conf"
-		if b, e := os.ReadFile(guard); e == nil && strings.TrimSpace(string(b)) == "[Unit]\nAfter=ocserv-tuner-recovery.service\n[Service]\nExecStartPre=/usr/local/sbin/ocserv-tuner recover --startup-check ocserv.service" {
+		if b, e := os.ReadFile(guard); e == nil && ownedGuard(string(b)) {
 			owned[guard] = true
 		}
 		e = filepath.WalkDir(dir, func(p string, f os.DirEntry, e error) error {

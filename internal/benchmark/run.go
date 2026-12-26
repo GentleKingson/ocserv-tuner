@@ -16,7 +16,7 @@ func (s *Session) Run(ctx context.Context, device, outer string, count int) (Sum
 		flows = append(flows, p.Flows)
 	}
 	directions := []string{p.Direction}
-	if p.Direction == "both" && p.Name != "quick" {
+	if p.Direction == "both" && p.Name != "quick" && p.Name != "stability" {
 		directions = []string{"download", "upload", "both"}
 	}
 	total := len(flows) * len(directions)
@@ -25,16 +25,21 @@ func (s *Session) Run(ctx context.Context, device, outer string, count int) (Sum
 	}
 	per := p.Bytes / uint64(total*p.Rounds)
 	for n := 1; n <= p.Rounds; n++ {
-		idle, e := s.Echo(ctx, count, 100*time.Millisecond)
+		remaining := time.Until(s.budget.until) / time.Duration(p.Rounds-n+1)
+		resumeAt := time.Now().Add(remaining - min(remaining/2, 15*time.Second))
+		interval := min(100*time.Millisecond, remaining/10/time.Duration(max(1, count)))
+		idle, e := s.echoUntil(ctx, count, interval, time.Now().Add(remaining/3))
 		if e != nil {
 			return Summary{}, e
 		}
+		var resume Latency
 		if p.Name == "stability" {
-			if e = sleep(ctx, time.Until(s.budget.until)-15*time.Second); e != nil {
+			per = min(per, 64<<10)
+			if e = sleep(ctx, time.Until(resumeAt)); e != nil {
 				return Summary{}, e
 			}
-			if _, e = s.Echo(ctx, 1, 0); e != nil {
-				return Summary{}, e
+			if resume, e = s.Echo(ctx, 1, 0); e != nil {
+				return Summary{Samples: []Sample{{Status: "interrupted", Resume: resume}}}, fmt.Errorf("idle resume failed, connection interrupted or timed out: %w", e)
 			}
 		}
 		run := func(direction string, concurrency int) error {
@@ -48,6 +53,7 @@ func (s *Session) Run(ctx context.Context, device, outer string, count int) (Sum
 			}
 			if direction != "udp" {
 				sample.RTT = idle
+				sample.Resume = resume
 			}
 			samples = append(samples, sample)
 			return nil

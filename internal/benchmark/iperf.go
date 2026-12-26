@@ -40,7 +40,7 @@ func IPerf(ctx context.Context, r Round) (Sample, error) {
 	if e != nil {
 		return skip, e
 	}
-	p, e := system.Route(ctx, addr.Addr())
+	p, e := system.TransportRoute(ctx, "tcp", addr)
 	if e != nil {
 		return skip, e
 	}
@@ -62,6 +62,18 @@ func IPerf(ctx context.Context, r Round) (Sample, error) {
 		}
 	}
 	args := []string{"-B", p.Source, "-c", addr.Addr().String(), "-p", strconv.Itoa(int(addr.Port())), "-J", "-l", "1024", "-n", strconv.FormatUint(r.Bytes/1024*1024, 10)}
+	if r.Rate > 0 {
+		if !strings.Contains(string(help), "--bitrate") {
+			return skip, nil
+		}
+		args = append(args, "-b", strconv.FormatUint(r.Rate, 10))
+	}
+	if r.Device != "" && !addr.Addr().IsLoopback() {
+		if !strings.Contains(string(help), "--bind-dev") {
+			return skip, nil
+		}
+		args = append(args, "--bind-dev", r.Device)
+	}
 	if r.Direction == "download" {
 		args = append(args, "-R")
 	}
@@ -75,7 +87,7 @@ func IPerf(ctx context.Context, r Round) (Sample, error) {
 	if e != nil || sample.Bytes > r.Bytes {
 		return skip, errFrame
 	}
-	after, e := system.Route(ctx, addr.Addr())
+	after, e := system.TransportRoute(ctx, "tcp", addr)
 	if e != nil || !p.SameRoute(after) {
 		return skip, errFrame
 	}

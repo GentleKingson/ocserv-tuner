@@ -114,6 +114,13 @@ func (s *Store) recover(ctx context.Context, id ID, g uint64) error {
 			}
 			failures = errors.Join(failures, err, s.Record(id, en))
 		}
+		if len(entries) > 0 && current.Boot == boot() {
+			p, err := s.Plan(id)
+			if err == nil {
+				err = s.health(ctx, id, p, false, false)
+			}
+			failures = errors.Join(failures, err)
+		}
 		if failures != nil {
 			_, err := s.Transition(id, Event{To: RecoveryRequired}, -1)
 			return errors.Join(ErrPartial, failures, err)

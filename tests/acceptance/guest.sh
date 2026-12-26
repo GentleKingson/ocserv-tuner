@@ -44,6 +44,11 @@ case $1 in
         # Distribution packages may ship a template without a server identity.
         # Require a valid source before measuring preservation across migration.
         if ! ocserv --test-config --config "$conf"; then
+            previous=$(dpkg-query -W -f='${Version}' ocserv)
+            if "$tool" migrate --to ocserv-pkg --version 1.6.0 --yes --allow-restart --allow-dependencies >invalid 2>&1; then exit 1; fi
+            grep -F CONFIG_PENDING invalid
+            test "$(dpkg-query -W -f='${Version}' ocserv)" = "$previous"
+            test ! -e /var/lib/ocserv-tuner/installation/pending.json
             install -m 600 test.key /etc/ocserv/vpn.key
             install -m 644 test.crt /etc/ocserv/vpn.crt
             install -m 600 passwd /etc/ocserv/

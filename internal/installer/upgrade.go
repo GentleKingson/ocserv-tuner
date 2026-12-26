@@ -27,6 +27,20 @@ func compatible(config []byte, target string) error {
 	}
 	return nil
 }
+func (r Record) matches(v Inventory) bool {
+	return r.Version != "" && r.Version == v.Installed && r.Channel != "" && r.Channel == v.Channel && r.File != "" && r.SHA256 != ""
+}
+func precheck(ctx context.Context, r Request, run system.Command) error {
+	if !r.Downgrade {
+		if _, e := run(ctx, "ocserv", "--test-config", "--config", Config); e != nil {
+			return fmt.Errorf("CONFIG_PENDING: finish configuration before migration (install --resume for a saved draft): %w", e)
+		}
+	}
+	if r.File != "" {
+		return recoveryCheck(ctx, Record{Version: r.Artifact.Version, File: r.File, SHA256: r.Artifact.SHA256}, Config)
+	}
+	return nil
+}
 func PlanUpgrade(ctx context.Context, r Request, inv Inventory) (UpgradePlan, error) {
 	p := UpgradePlan{Before: inv, RestartPossible: true}
 	if inv.Installed == "" || len(inv.Affected) != 1 || inv.Affected[0].Config != Config {
@@ -39,10 +53,15 @@ func PlanUpgrade(ctx context.Context, r Request, inv Inventory) (UpgradePlan, er
 	if e = compatible(raw, inv.Target); e != nil {
 		return p, e
 	}
+	if !r.DownloadOnly && !r.Downgrade {
+		if e = precheck(ctx, Request{}, system.Exec); e != nil {
+			return p, e
+		}
+	}
 	p.ConfigurationRecoverable = true
 	if b, e := os.ReadFile(Root + "/source.json"); e == nil {
 		var rec Record
-		if json.Unmarshal(b, &rec) == nil && rec.Version == inv.Installed && rec.File != "" && Verify(ctx, Artifact{Version: rec.Version, SHA256: rec.SHA256}, rec.File) == nil {
+		if json.Unmarshal(b, &rec) == nil && rec.matches(inv) && Verify(ctx, Artifact{Version: rec.Version, SHA256: rec.SHA256}, rec.File) == nil {
 			p.Previous = rec
 		}
 	}
@@ -57,7 +76,12 @@ func Previous(ctx context.Context, v Inventory) (UpgradePlan, error) {
 		return p, e
 	}
 	var rec Record
-	if json.Unmarshal(b, &rec) != nil || rec.File == "" || rec.Version == "" {
+	raw, e := os.ReadFile(Root + "/previous.json")
+	if e != nil {
+		return p, e
+	}
+	var inv Inventory
+	if json.Unmarshal(raw, &inv) != nil || json.Unmarshal(b, &rec) != nil || !rec.matches(inv) {
 		return p, fmt.Errorf("only configuration recovery available, inspect previous.conf")
 	}
 	if _, e = system.Exec(ctx, "dpkg", "--compare-versions", rec.Version, "lt", v.Installed); e != nil {
@@ -102,7 +126,7 @@ func UpgradeStatus(ctx context.Context) (any, error) {
 }
 
 func restartPending(v Inventory, same bool) bool {
-	return len(v.Affected) > 0 && v.Affected[0].Active && (!same || v.Running == "unknown" || !strings.HasPrefix(v.Installed, v.Running+"-"))
+	return len(v.Affected) > 0 && (!v.Affected[0].Active || !same || v.Running == "unknown" || !strings.HasPrefix(v.Installed, v.Running+"-"))
 }
 
 func recoveryCheck(ctx context.Context, rec Record, config string) error {
@@ -119,7 +143,7 @@ func recoveryCheck(ctx context.Context, rec Record, config string) error {
 	}
 	exe := filepath.Join(temp, "usr/sbin/ocserv")
 	if _, e = system.Exec(ctx, exe, "--test-config", "--config", config); e != nil {
-		return fmt.Errorf("old binary cannot validate retained config: %w", e)
+		return fmt.Errorf("target binary cannot validate retained config: %w", e)
 	}
 	return nil
 }

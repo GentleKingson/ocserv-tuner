@@ -158,7 +158,7 @@ func (o benchOptions) execute(ctx context.Context, sub string, args []string) (r
 	if o.path == "" {
 		p.Path = "D"
 	}
-	r := benchmark.Round{Number: 1, Target: o.target, Path: p.Path, Device: o.device, Direction: p.Direction, Duration: p.Duration, Bytes: p.Bytes, Controlled: true, Probe: "tcp", Flows: 1}
+	r := benchmark.Round{Number: 1, Target: o.target, Path: p.Path, Device: o.device, Direction: p.Direction, Duration: p.Duration, Bytes: p.Bytes, Rate: p.Rate, Controlled: true, Probe: "tcp", Flows: 1}
 	var sample benchmark.Sample
 	switch o.engine {
 	case "iperf3":

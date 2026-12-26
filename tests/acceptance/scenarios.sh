@@ -47,6 +47,14 @@ ip -n c1 route get 198.51.100.2 | grep 'dev tun0'
 check_runner during
 probe_session 192.0.2.1 eth0 A direct
 probe_session 10.78.0.1 tun0 B baseline
+# A TCP-only policy must not be authorized by the UDP default route.
+ip -n c1 route add 198.51.100.2/32 dev eth0 table 123
+ip -n c1 rule add pref 100 ipproto tcp dport 80 lookup 123
+ip -n c1 route get 198.51.100.2 ipproto tcp dport 80 | grep 'dev eth0'
+if client c1 "$server_bin" benchmark --path C --interface tun0 --target 198.51.100.2:80 --yes >policy.out 2>&1; then exit 1; fi
+grep -F 'unexpected interface' policy.out
+ip -n c1 rule del pref 100 ipproto tcp dport 80 lookup 123
+ip -n c1 route del 198.51.100.2/32 dev eth0 table 123
 client c1 "$server_bin" benchmark --path C --interface tun0 --target 198.51.100.2:80 --yes --json >client-target
 passed C
 remote "$tuner" benchmark --path D --target 198.51.100.2:80 --yes --json >server-target

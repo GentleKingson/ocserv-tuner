@@ -53,7 +53,8 @@ func Resume(ctx context.Context, path string) (Draft, error) {
 	if e != nil {
 		return d, e
 	}
-	if checksum(raw) != d.Digest {
+	d.Applied = d.Step == 8 && d.Candidate != "" && checksum(raw) == d.Candidate
+	if !d.Applied && checksum(raw) != d.Digest {
 		return d, fmt.Errorf("preview configuration again: %w", transaction.ErrDrift)
 	}
 	return d, ctx.Err()

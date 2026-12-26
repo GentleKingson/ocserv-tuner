@@ -127,6 +127,9 @@ func units(ctx context.Context, service string) []Unit {
 	return list
 }
 
+func TunerUnit(name string) bool {
+	return name == system.RecoveryUnit || name == "ocserv-tuner-qdisc.service" || strings.HasPrefix(name, "ocserv-tuner-rollback@") || strings.HasPrefix(name, "ocserv-tuner-rollback-")
+}
 func Discover(ctx context.Context, o Options) ([]system.Instance, error) {
 	if o.Root == "" {
 		o.Root = "/"
@@ -152,6 +155,10 @@ func Discover(ctx context.Context, o Options) ([]system.Instance, error) {
 			}
 		}
 	}
+	if TunerUnit(o.Service) {
+		return nil, fmt.Errorf("not an ocserv instance")
+	}
+	o.Units = slices.DeleteFunc(slices.Clone(o.Units), func(u Unit) bool { return TunerUnit(u.Service) })
 	var fallback string
 	for _, p := range []string{pkgPath, "/etc/ocserv/ocserv.conf", "/usr/local/etc/ocserv/ocserv.conf", "/opt/ocserv/etc/ocserv.conf"} {
 		if p != "" {

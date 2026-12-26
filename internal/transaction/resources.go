@@ -39,7 +39,7 @@ func readValue(path string) (string, error) {
 func (a Adapter) Prepare(ctx context.Context, op tuning.Operation, persistent bool) (Entry, error) {
 	en := Entry{Operation: op, Persistent: persistent}
 	sp, ok := tuning.Lookup(op.Key)
-	if !ok || sp.Kind != op.Kind || !sp.Valid(op.Target) {
+	if !ok || sp.Kind != op.Kind || !validTarget(sp, op) {
 		return en, ErrIntegrity
 	}
 	if a.Root == "/" {
@@ -284,8 +284,8 @@ func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 		if e != nil {
 			return e
 		}
-		if en.Remove && !now.Exists && now.Path == en.Image.Path {
-			return nil
+		if en.Remove && now.Exists {
+			return ErrDrift
 		}
 		if now.Path != en.Image.Path {
 			return ErrDrift
@@ -295,7 +295,7 @@ func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 			if e != nil || v != op.Target {
 				return ErrDrift
 			}
-		} else if !bytes.Equal(now.Data, en.Next) {
+		} else if !en.Remove && !bytes.Equal(now.Data, en.Next) {
 			return ErrDrift
 		}
 		if op.Kind == "systemd" {
@@ -331,15 +331,15 @@ func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 			if !reflect.DeepEqual(now, *en.Image) {
 				return ErrDrift
 			}
-			if !now.Exists {
-				return nil
+			if now.Exists {
+				if e = os.Remove(now.Path); e != nil {
+					return e
+				}
+				if e = syncDir(filepath.Dir(now.Path)); e != nil {
+					return e
+				}
 			}
-			if e = os.Remove(now.Path); e != nil {
-				return e
-			}
-			return syncDir(filepath.Dir(now.Path))
-		}
-		if e := Replace(en.Path, *en.Image, en.Next); e != nil {
+		} else if e := Replace(en.Path, *en.Image, en.Next); e != nil {
 			return e
 		}
 	} else {

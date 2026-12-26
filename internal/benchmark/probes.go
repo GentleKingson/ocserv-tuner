@@ -2,9 +2,11 @@ package benchmark
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
-	"net"
+	"os/exec"
+
 	"net/netip"
 	"runtime"
 	"strconv"
@@ -32,7 +34,7 @@ func Probe(ctx context.Context, r Round) (Sample, error) {
 		if e != nil {
 			return s, e
 		}
-		p, e := system.Route(ctx, ap.Addr())
+		p, e := system.TransportRoute(ctx, "tcp", ap)
 		if e != nil {
 			return s, e
 		}
@@ -42,14 +44,14 @@ func Probe(ctx context.Context, r Round) (Sample, error) {
 			}
 		}
 		begin := time.Now()
-		c, e := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", r.Target)
+		c, e := p.Dial(ctx, "tcp", r.Target, r.Device)
 		if e != nil {
 			return s, e
 		}
 		s.Duration = time.Since(begin)
 		c.Close()
 		s.Connect = Statistics([]time.Duration{s.Duration}, 1)
-		after, e := system.Route(ctx, ap.Addr())
+		after, e := system.TransportRoute(ctx, "tcp", ap)
 		if e != nil || !p.SameRoute(after) {
 			return s, fmt.Errorf("route changed")
 		}
@@ -78,9 +80,20 @@ func Probe(ctx context.Context, r Round) (Sample, error) {
 	default:
 		return s, errFrame
 	}
+	if r.Device != "" {
+		if runtime.GOOS != "linux" {
+			s.Reason = "interface binding unavailable"
+			return s, nil
+		}
+		args = append(args, "-I", r.Device, "-W", "1")
+	}
 	start := time.Now()
 	_, e = system.Exec(ctx, "ping", append(args, ip.String())...)
 	if e != nil {
+		var exit *exec.ExitError
+		if runtime.GOOS == "linux" && errors.As(e, &exit) && exit.ExitCode() == 1 {
+			s.Status = "no-reply"
+		}
 		s.Reason = "unavailable or no reply"
 		return s, ctx.Err()
 	}

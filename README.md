@@ -28,7 +28,7 @@ sudo ocserv-tuner install --file /srv/ocserv.deb --trust-local --offline --yes
 sudo ocserv-tuner install --resume --domain vpn.example.org --cert /etc/vpn/fullchain.pem --key /etc/vpn/key.pem --auth pam --pool 10.77.0.0/24 --dns 10.1.0.53 --routes 10.1.0.0/16 --start --yes
 ```
 
-以上为不同入口。向导默认快速模式，--advanced 增加端口和 IPv6 提示。无人值守时使用 --non-interactive 或 --json，写入需要 --yes。离线模式需要事先安装依赖，第三方 deb 的维护脚本仍拥有主机权限。证书、域名或 DNS 未齐时保持 CONFIG_PENDING。默认 plain，首账户通过 --account 指定，由 ocpasswd 在终端读取密码。已有账户文件保留。--ca 指定私有 CA。--enable 独立授权开机启动。先用真实客户端验证分流或全隧道目标，--network-verified 仅记录操作者确认。工具不会配置 NAT、转发或防火墙。
+以上为不同入口。向导默认快速模式，--advanced 增加端口和 IPv6 提示。无人值守时使用 --non-interactive 或 --json，写入需要 --yes。离线模式需要事先安装依赖，第三方 deb 的维护脚本仍拥有主机权限。证书、域名或 DNS 未齐时保持 CONFIG_PENDING。默认 plain，首账户通过 --account 指定，由 ocpasswd 在终端读取密码。已有账户文件保留。证书认证时，--ca 指定客户端 CA，服务器证书默认使用系统根，可用 --server-ca 指定服务器私有 CA。其他认证方式仍支持 --ca 作为服务器私有 CA。写入后启动或自启失败时，用 install --resume --yes 重复原先授权的 --start 或 --enable。--enable 独立授权开机启动。先用真实客户端验证分流或全隧道目标，--network-verified 仅记录操作者确认。工具不会配置 NAT、转发或防火墙。
 
 已有实例运行 install 只读列出影响范围。安装记录与当前版本匹配时标记 verified，外部重装相同版本仍需人工核实。使用 `install --manage --service ocserv.service --yes` 保存所选配置基线。升级和迁移都需要单独授权。
 
