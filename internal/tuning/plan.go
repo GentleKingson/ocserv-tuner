@@ -132,7 +132,20 @@ func Build(s system.Snapshot, f []diagnose.Finding, u Intent) (Plan, error) {
 			d.Cost, e = cost(s, u, d)
 			if e != nil || d.Cost.Peak > p.Budget-p.Cost.Peak {
 				d.State = "blocked"
-				d.Reason = "unknown resource impact or insufficient budget"
+				switch {
+				case s.Host.CPUQuota.Status != "valid" || s.Host.CPUQuota.Value <= 0:
+					d.Reason = "CPU quota unavailable: " + s.Host.CPUQuota.Source + " " + s.Host.CPUQuota.Reason
+				case metric(s, "cpu_safe") == 0:
+					d.Reason = "CPU busy or missing CPU samples"
+				case e != nil:
+					d.Reason = "unknown resource impact"
+				case s.Host.Headroom.Status != "valid":
+					d.Reason = "memory headroom unavailable: " + s.Host.Headroom.Source + " " + s.Host.Headroom.Reason
+				case metric(s, "memory_safe") == 0:
+					d.Reason = "memory pressure or missing PSI samples"
+				default:
+					d.Reason = fmt.Sprintf("peak %d bytes exceeds remaining budget %d bytes", d.Cost.Peak, p.Budget-p.Cost.Peak)
+				}
 				d.Target = d.Before
 			}
 		}

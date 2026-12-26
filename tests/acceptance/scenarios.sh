@@ -90,7 +90,13 @@ printf '{"dedicated_host":true,"device":"%s","queue_peak_bytes":67108864}\n' "$t
 rc=0
 remote "$tuner" apply --module queue --set qdisc=fq --policy /run/test-queue.json \
     --temporary --alternate-access --yes --json >trial || rc=$?
-if [[ $rc != 16 ]]; then cat trial; exit 1; fi
+if [[ $rc != 16 ]]; then
+    cat trial
+    remote cat /proc/self/cgroup /proc/pressure/memory /sys/fs/cgroup/cgroup.controllers
+    remote grep MemAvailable /proc/meminfo
+    remote 'find /sys/fs/cgroup/user.slice -name cgroup.controllers -print -exec cat {} \;'
+    exit 1
+fi
 id=$(python3 -c 'import json; print(json.load(open("trial"))["data"]["id"])')
 [[ $id =~ ^tx-[a-z0-9]+$ ]]
 queue_snapshot trial
