@@ -12,6 +12,8 @@ import (
 var errFrame = errors.New("invalid benchmark frame")
 
 type frame struct {
+	Sustained                  bool          `json:",omitempty"`
+	WindowBytes                uint64        `json:",omitempty"`
 	Remaining                  time.Duration `json:",omitempty"`
 	Bidirectional              bool
 	Version                    int

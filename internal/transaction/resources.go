@@ -18,6 +18,7 @@ import (
 )
 
 type Adapter struct {
+	sendQueue          network.NetlinkSend
 	Root               string
 	Run                system.Command
 	AllowRestart, Boot bool

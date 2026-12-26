@@ -17,8 +17,17 @@ import (
 type measureFunc func(context.Context, benchmark.Profile) (benchmark.Summary, error)
 
 func runTrial(ctx context.Context, s *transaction.Store, p tuning.Plan, profile benchmark.Profile, opts transaction.Options, measure measureFunc) (benchmark.Comparison, error) {
+	if len(p.Operations) == 0 {
+		return benchmark.Comparison{}, transaction.ErrAuthorization
+	}
+	return pairedTrial(ctx, s, profile, opts, measure, func(benchmark.Summary) (tuning.Plan, error) { return p, nil })
+}
+
+type planForBaseline func(benchmark.Summary) (tuning.Plan, error)
+
+func pairedTrial(ctx context.Context, s *transaction.Store, profile benchmark.Profile, opts transaction.Options, measure measureFunc, plan planForBaseline) (benchmark.Comparison, error) {
 	var result benchmark.Comparison
-	if len(p.Operations) == 0 || !opts.Authorized || !opts.AlternateAccess || opts.AutoConfirm {
+	if !opts.Authorized || !opts.AlternateAccess || opts.AutoConfirm {
 		return result, transaction.ErrAuthorization
 	}
 	parts := profile.Split()
@@ -31,6 +40,25 @@ func runTrial(ctx context.Context, s *transaction.Store, p tuning.Plan, profile 
 	}
 	if !before.Complete {
 		return result, fmt.Errorf("incomplete baseline")
+	}
+	p, e := plan(before)
+	if e != nil {
+		return result, e
+	}
+	if len(p.Operations) == 0 {
+		if p.Intent.Set["qdisc"] != "fq-auto" {
+			return result, transaction.ErrAuthorization
+		}
+		result = benchmark.Comparison{ID: string(transaction.NewID("bench")), Before: before, Mode: string(p.Mode), Verdict: "Skipped"}
+		for _, d := range p.Decisions {
+			if d.Key == "qdisc" {
+				result.Reason = sharedSkipReason(d.Reason)
+			}
+		}
+		return result, nil
+	}
+	if e = checkTunnelTimer(p, opts); e != nil {
+		return result, e
 	}
 	var after benchmark.Summary
 	opts.Verification = profile.Duration
@@ -47,6 +75,11 @@ func runTrial(ctx context.Context, s *transaction.Store, p tuning.Plan, profile 
 	}
 	id, e := s.Apply(ctx, p, opts)
 	result = benchmark.Compare(before, after, string(p.Mode))
+	if p.Intent.Set["qdisc"] == "fq-auto" {
+		result.Trial = "fq-auto"
+	} else if p.Intent.TunnelIdentity != "" {
+		result.Trial = "manual"
+	}
 	result.ID = string(transaction.NewID("bench"))
 	result.Transaction = string(id)
 	if e != nil {
@@ -68,6 +101,23 @@ func Trial(ctx context.Context, p tuning.Plan, profile benchmark.Profile, tempor
 	return o.trial(ctx, p, profile, transaction.Options{Temporary: temporary, Authorized: profile.Consent, AlternateAccess: profile.AlternateAccess})
 }
 func (o benchOptions) trial(ctx context.Context, p tuning.Plan, profile benchmark.Profile, opts transaction.Options) (benchmark.Comparison, error) {
+	if len(p.Operations) == 0 {
+		return benchmark.Comparison{}, transaction.ErrAuthorization
+	}
+	if p.Intent.TunnelIdentity != "" {
+		if o.device != "" && o.device != p.Intent.Device || profile.Path != "B" {
+			return benchmark.Comparison{}, errArgs
+		}
+		o.device = p.Intent.Device
+	}
+	return o.measureTrial(ctx, profile, opts, func(before benchmark.Summary) (tuning.Plan, error) {
+		if p.Intent.TunnelIdentity != "" && (before.Tunnel == nil || before.Tunnel.Identity != p.Intent.TunnelIdentity) {
+			return tuning.Plan{}, transaction.ErrDrift
+		}
+		return p, nil
+	})
+}
+func (o benchOptions) measureTrial(ctx context.Context, profile benchmark.Profile, opts transaction.Options, plan planForBaseline) (benchmark.Comparison, error) {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || os.Geteuid() != 0 || o.bind == "" || o.cred == "" {
 		return benchmark.Comparison{}, transaction.ErrAuthorization
 	}
@@ -76,7 +126,7 @@ func (o benchOptions) trial(ctx context.Context, p tuning.Plan, profile benchmar
 		return benchmark.Comparison{}, e
 	}
 	store.Runtime = transaction.Adapter{Root: "/", Run: system.Exec, AllowRestart: opts.AllowRestart}.Runtime()
-	return runTrial(ctx, store, p, profile, opts, o.serve)
+	return pairedTrial(ctx, store, profile, opts, o.serve, plan)
 }
 func (o benchOptions) serve(ctx context.Context, p benchmark.Profile) (benchmark.Summary, error) {
 	var empty benchmark.Summary
@@ -87,7 +137,13 @@ func (o benchOptions) serve(ctx context.Context, p benchmark.Profile) (benchmark
 	if e != nil {
 		return empty, e
 	}
-	s, e := benchmark.Listen(ctx, ip, p)
+	var probe benchmark.TunnelProbe
+	if o.device != "" && p.Path == "B" {
+		probe = func(ctx context.Context, peer netip.Addr) (benchmark.TunnelPath, error) {
+			return tunnelPath(ctx, o.device, ip.String(), peer.String())
+		}
+	}
+	s, e := benchmark.ListenWithTunnel(ctx, ip, p, probe)
 	if e != nil {
 		return empty, e
 	}
@@ -112,7 +168,7 @@ func (o benchOptions) integrate(ctx context.Context, pf planFlags, co CollectOpt
 	if co.Replay != "" || pf.dry || !opts.Authorized || !opts.AlternateAccess {
 		return env, transaction.ErrAuthorization
 	}
-	p, e := pf.preview(ctx, co)
+	u, e := pf.intent(co.Module)
 	if e != nil {
 		return env, e
 	}
@@ -120,7 +176,22 @@ func (o benchOptions) integrate(ctx context.Context, pf planFlags, co CollectOpt
 	if e != nil {
 		return env, e
 	}
-	c, e := o.trial(ctx, p, profile, opts)
+	var c benchmark.Comparison
+	if u.Set["qdisc"] == "fq-auto" {
+		if !opts.Temporary || pf.baseline != "" || profile.Path != "B" || o.engine != "native" || u.Device == "" || o.device != "" && o.device != u.Device {
+			return env, errArgs
+		}
+		o.device = u.Device
+		c, e = o.measureTrial(ctx, profile, opts, func(before benchmark.Summary) (tuning.Plan, error) {
+			return pf.build(ctx, co, u, &before)
+		})
+	} else {
+		p, err := pf.build(ctx, co, u, nil)
+		if err != nil {
+			return env, err
+		}
+		c, e = o.trial(ctx, p, profile, opts)
+	}
 	env.Data = c
 	if e != nil {
 		return env, e

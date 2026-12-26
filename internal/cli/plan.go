@@ -7,17 +7,21 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/GentleKingson/ocserv-tuner/internal/benchmark"
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/network"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
+	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
 )
 
 type planFlags struct {
+	baseline, reports                                 string
 	mode, policy, bandwidth, download, upload, memory string
 	clients                                           uint64
 	rtt                                               time.Duration
@@ -27,6 +31,7 @@ type planFlags struct {
 }
 
 func (p *planFlags) bind(fs *flag.FlagSet) {
+	fs.StringVar(&p.baseline, "baseline", "", "paired server report ID")
 	fs.StringVar(&p.mode, "mode", "", "strategy")
 	fs.StringVar(&p.policy, "policy", "", "JSON intent")
 	fs.StringVar(&p.bandwidth, "bandwidth", "", "both directions")
@@ -125,6 +130,8 @@ func Preview(ctx context.Context, args []string) (tuning.Plan, error) {
 	var p planFlags
 	var o CollectOptions
 	p.bind(fs)
+	fs.DurationVar(&o.Watch, "watch", 0, "sampling window")
+	fs.StringVar(&p.reports, "reports", filepath.Join(transaction.DefaultRoot, "reports"), "report root")
 	fs.StringVar(&o.Service, "service", "", "")
 	fs.StringVar(&o.Config, "config", "", "")
 	fs.StringVar(&o.Module, "module", "", "")
@@ -144,6 +151,12 @@ func (p planFlags) preview(ctx context.Context, o CollectOptions) (tuning.Plan, 
 	if e != nil {
 		return tuning.Plan{}, e
 	}
+	return p.build(ctx, o, u, nil)
+}
+func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent, paired *benchmark.Summary) (tuning.Plan, error) {
+	if o.Watch < 0 || o.Watch > 0 && (o.Quick || o.Replay != "") {
+		return tuning.Plan{}, errArgs
+	}
 	o.Module = ""
 	env, e := Diagnose(ctx, o)
 	if e != nil {
@@ -151,7 +164,28 @@ func (p planFlags) preview(ctx context.Context, o CollectOptions) (tuning.Plan, 
 	}
 	s := env.Data.(report.Result).Snapshot
 	if o.Replay == "" {
-		liveInputs(ctx, &s, u)
+		q, err := liveInputs(ctx, &s, u)
+		if err != nil && u.Set["qdisc"] != "" {
+			if u.Set["qdisc"] != "fq-auto" {
+				return tuning.Plan{}, err
+			}
+			u.Baseline.Reason = err.Error()
+		}
+		if q.Tunnel {
+			u.TunnelIdentity = q.Identity
+			if u.Set["qdisc"] == "fq-auto" {
+				if paired == nil && p.baseline != "" {
+					summary, err := readBaseline(p.reports, p.baseline)
+					if err != nil {
+						return tuning.Plan{}, err
+					}
+					paired = &summary
+				}
+				if paired != nil {
+					u.Baseline = downloadEvidence(ctx, system.Exec, *paired, q, u.ActiveFlows)
+				}
+			}
+		}
 		s.Parameters = map[string]system.Measurement[string]{}
 		for _, sp := range tuning.Specs() {
 			if sp.Kind == "sysctl" {
@@ -205,7 +239,7 @@ func budgetSignals(s *system.Snapshot, psi string, u tuning.Intent) {
 	}
 }
 
-func liveInputs(ctx context.Context, s *system.Snapshot, u tuning.Intent) {
+func liveInputs(ctx context.Context, s *system.Snapshot, u tuning.Intent) (network.QueueImage, error) {
 	psi, _ := system.Read("/proc/pressure/memory")
 	budgetSignals(s, psi, u)
 	if raw, e := system.Read("/proc/sys/net/ipv4/tcp_available_congestion_control"); e == nil && strings.Contains(" "+raw+" ", " bbr ") {
@@ -224,15 +258,20 @@ func liveInputs(ctx context.Context, s *system.Snapshot, u tuning.Intent) {
 	}
 	if u.Device != "" && u.Dedicated && u.QueuePeak > 0 {
 		q, e := network.ReadQueue(ctx, system.Exec, u.Device)
-		if e == nil {
-			for _, dev := range s.Interfaces {
-				if dev.Name != q.Device || dev.Index != q.Index {
-					continue
-				}
-				for k, n := range map[string]uint64{"egress_ifindex": uint64(q.Index), "controlled_egress": u.Egress, "stable_egress_bps": u.Egress, "queue_peak_bytes": u.QueuePeak, "queue_recoverable": 1} {
-					s.Gauges[k] = system.Valid("tc and policy", n)
-				}
-			}
+		if e != nil {
+			return network.QueueImage{}, fmt.Errorf("queue %s: %w", u.Device, e)
 		}
+		for j, dev := range s.Interfaces {
+			if dev.Name != q.Device || dev.Index != q.Index {
+				continue
+			}
+			s.Interfaces[j].Qdisc = q.Value()
+			for k, n := range map[string]uint64{"egress_ifindex": uint64(q.Index), "controlled_egress": u.Egress, "stable_egress_bps": u.Egress, "queue_peak_bytes": u.QueuePeak, "queue_recoverable": 1} {
+				s.Gauges[k] = system.Valid("tc and policy", n)
+			}
+			return q, nil
+		}
+		return network.QueueImage{}, fmt.Errorf("queue %s: interface changed during sampling", u.Device)
 	}
+	return network.QueueImage{}, nil
 }

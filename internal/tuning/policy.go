@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
@@ -148,6 +149,9 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 						scope.Device = dev.Name
 						scope.Index = dev.Index
 						old = dev.Qdisc
+						if dev.Name == u.Device {
+							scope.Identity = u.TunnelIdentity
+						}
 					}
 				}
 			}
@@ -158,6 +162,17 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 			if explicit {
 				d.Candidate = v
 				d.Reason = "explicit trial"
+				if sp.Kind == "qdisc" {
+					if v == "fq-auto" {
+						d.Candidate, d.Reason = fqAuto(u, scope)
+					} else if scope.Identity != "" || strings.HasPrefix(v, "fq maxrate ") {
+						d.Reason = "manual tunnel control"
+						if scope.Identity == "" || u.Module != "queue" || !u.Dedicated || u.QueuePeak == 0 || v != "fq" && (!strings.HasPrefix(v, "fq maxrate ") || number(strings.TrimPrefix(v, "fq maxrate ")) > u.fqCapacity()) {
+							d.State = "blocked"
+							d.Reason = "requires dedicated tunnel and bounded fq rate"
+						}
+					}
+				}
 			}
 			switch {
 			case slices.Contains(u.Exclude, sp.Key) || slices.Contains(u.Exclude, sp.Module) || path && slices.Contains(u.Exclude, "path"):
@@ -173,6 +188,7 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 			}
 			if d.State == "skip" && d.Reason != "excluded" {
 				switch {
+				case v == "fq-auto" && d.Candidate == "":
 				case old == "":
 					d.State = "unsupported"
 					d.Reason = "current value unknown"
@@ -200,7 +216,7 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 					d.Reason = "BBR unavailable"
 				case explicit:
 					d.State = "change"
-					d.Target = v
+					d.Target = d.Candidate
 				default:
 					d.State = "recommend"
 					d.Reason += "; uncalibrated"
@@ -229,4 +245,53 @@ func sufficient(sp Spec, old, target string) bool {
 		return number(old) >= number(target)
 	}
 	return false
+}
+
+func (u Intent) fqCapacity() uint64 {
+	if u.Download > 0 && (u.Egress == 0 || u.Download < u.Egress) {
+		return u.Download
+	}
+	return u.Egress
+}
+
+func (b FQBaseline) Expires() time.Time { return b.Collected.Add(5 * time.Minute) }
+
+func fqAuto(u Intent, scope ScopeKey) (string, string) {
+	b := u.Baseline
+	if b.Reason != "" {
+		return "", b.Reason
+	}
+	if !u.Dedicated || u.QueuePeak == 0 || scope.Device != u.Device || scope.Identity == "" || !strings.HasPrefix(scope.Identity, scope.Host+"/"+scope.Namespace+"/") {
+		return "", "requires a verified dedicated TUN and queue budget"
+	}
+	if b.Identity == "" || b.Identity != scope.Identity {
+		return "", "missing or mismatched tunnel baseline"
+	}
+	if now := time.Now(); now.Before(b.Collected) || !now.Before(b.Expires()) {
+		return "", "expired or future baseline"
+	}
+	if b.Flows != u.ActiveFlows || b.Flows == 0 {
+		return "", "missing or mismatched active flows"
+	}
+	if u.RTT != 0 && u.RTT != b.RTT {
+		return "", "conflicting RTT"
+	}
+	capacity := u.fqCapacity()
+	info := fmt.Sprintf("idle RTT %s, %d bit/s, %d flows", b.RTT, capacity, b.Flows)
+	if b.RTT < 50*time.Millisecond {
+		return "", info + ", below 50 ms"
+	}
+	if !b.Pressure {
+		return "", info + ", no same-round download pressure"
+	}
+	n, e := FQRate(capacity, b.Flows)
+	if e != nil {
+		return "", info + ", missing capacity or unsupported rate"
+	}
+	return "fq maxrate " + decimal(n), info + ", 90% per-flow trial"
+}
+
+func (u Intent) MatchesFQTrial(op Operation) bool {
+	target, _ := fqAuto(u, op.Scope)
+	return target != "" && target == op.Target
 }

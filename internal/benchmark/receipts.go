@@ -3,30 +3,78 @@ package benchmark
 import (
 	"math"
 	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
 
 type receipt struct {
-	both         bool
 	round, flows int
 	direction    string
 }
 type traffic struct {
-	streams int
-	bytes   uint64
+	clock              func() time.Time
+	reserved, window   uint64
+	uploads, downloads int
+	bytes              uint64
+	start              func() system.Path
+	server             Resources
+	complete           bool
+	unconfirmed        bool
 }
 
-func (s *Session) record(f frame) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.receipts == nil {
-		s.receipts = map[receipt]traffic{}
+// Concurrent streams share one counter window, including both directions
+// for a bidirectional transfer. Read procfs outside the session lock.
+func (s *Session) beginGroup(f frame) *traffic {
+	direction := f.Direction
+	if f.Bidirectional {
+		direction = "both"
 	}
-	k := receipt{f.Bidirectional, f.Round, f.Flows, f.Direction}
-	r := s.receipts[k]
-	r.streams++
-	r.bytes += f.Bytes
-	s.receipts[k] = r
+	key := receipt{f.Round, f.Flows, direction}
+	s.mu.Lock()
+	if s.receipts == nil {
+		s.receipts = map[receipt]*traffic{}
+	}
+	group := s.receipts[key]
+	if group == nil {
+		group = &traffic{clock: sync.OnceValue(time.Now), start: sync.OnceValue(s.snapshot)}
+		s.receipts[key] = group
+	}
+	s.mu.Unlock()
+	group.start()
+	return group
 }
+
+func (s *Session) record(group *traffic, f frame, actual uint64, confirmed bool) {
+	s.mu.Lock()
+	if f.Direction == "upload" {
+		group.uploads++
+	} else {
+		group.downloads++
+	}
+	group.reserved += f.Bytes
+	group.bytes += actual
+	if f.Sustained {
+		group.window += f.WindowBytes
+	}
+	group.unconfirmed = group.unconfirmed || !confirmed
+	last := group.uploads+group.downloads == f.Flows
+	if f.Bidirectional {
+		last = group.uploads == f.Flows && group.downloads == f.Flows
+	}
+	s.mu.Unlock()
+	if last {
+		server := resourceDelta(group.start(), s.snapshot())
+		s.mu.Lock()
+		if !group.unconfirmed {
+			group.server = server
+		}
+		group.complete = true
+		s.mu.Unlock()
+	}
+}
+
 func (s *Session) validateSummary(summary Summary) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -36,9 +84,14 @@ func (s *Session) validateSummary(summary Summary) bool {
 	target := netip.MustParseAddrPort(s.address).Addr().String()
 	remaining := s.Profile.Bytes
 	var udpBytes uint64
-	for _, v := range summary.Samples {
+	for i := range summary.Samples {
+		v := &summary.Samples[i]
+		v.Server = Resources{}
 		r := v.Round
-		if v.Status != "complete" || v.Bytes == 0 || v.Bytes > remaining || r.Path != s.Profile.Path || r.Target != target || v.Duration <= 0 || v.Duration > s.Profile.Duration || r.Duration != s.Profile.Duration || r.Rate != s.Profile.Rate || r.Number < 1 || r.Number > s.Profile.Rounds || math.Abs(v.BPS-Goodput(v.Bytes, v.Duration)) > 0.01 {
+		if v.Status != "complete" || v.Bytes == 0 || v.Bytes > remaining || r.Path != s.Profile.Path || r.Target != target || v.Duration <= 0 || v.Duration > s.Profile.Duration || r.Duration != s.Profile.Duration || r.Rate != s.Profile.Rate || r.Number < 1 || r.Number > s.Profile.Rounds || !v.Sustained && math.Abs(v.BPS-Goodput(v.Bytes, v.Duration)) > 0.01 {
+			return false
+		}
+		if v.Sustained != s.Profile.Sustained || v.Sustained && r.Direction != s.Profile.Direction {
 			return false
 		}
 		remaining -= v.Bytes
@@ -46,26 +99,23 @@ func (s *Session) validateSummary(summary Summary) bool {
 			udpBytes += v.Bytes
 			continue
 		}
-		if v.Bytes != r.Bytes || v.Warmup <= 0 {
+		if !v.validTCP() {
 			return false
 		}
-		dirs := []string{r.Direction}
-		if r.Direction == "both" {
-			dirs = []string{"upload", "download"}
+		key := receipt{r.Number, r.Flows, r.Direction}
+		group := s.receipts[key]
+		if group == nil || !group.complete || group.bytes != v.Bytes || group.reserved != r.Bytes || group.window != v.WindowBytes {
+			return false
 		}
-		var total uint64
-		for _, d := range dirs {
-			k := receipt{r.Direction == "both", r.Number, r.Flows, d}
-			data, ok := s.receipts[k]
-			if !ok || data.streams != r.Flows {
+		if r.Direction == "both" {
+			if group.uploads != r.Flows || group.downloads != r.Flows {
 				return false
 			}
-			total += data.bytes
-			delete(s.receipts, k)
-		}
-		if total != v.Bytes {
+		} else if group.uploads+group.downloads != r.Flows {
 			return false
 		}
+		v.Server = group.server
+		delete(s.receipts, key)
 	}
 	return len(s.receipts) == 0 && udpBytes <= s.udpSent.Load()
 }

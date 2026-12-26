@@ -50,10 +50,7 @@ func Current(ctx context.Context, op tuning.Operation) (string, error) {
 		if e != nil {
 			return "", e
 		}
-		if q.Kind == "cake" {
-			return fmt.Sprintf("cake %d", q.Options["bandwidth"]), nil
-		}
-		return q.Kind, nil
+		return q.Value(), nil
 	}
 	return "", ErrIntegrity
 }

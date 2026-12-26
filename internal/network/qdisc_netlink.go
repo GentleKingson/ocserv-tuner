@@ -1,0 +1,99 @@
+package network
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// NetlinkSend exchanges one request and acknowledgement on a fresh route socket.
+type NetlinkSend func(context.Context, []byte) error
+
+// Linux rtnetlink.h, pkt_sched.h and netlink.h. A fresh socket needs one sequence.
+const (
+	newQdisc         = 36
+	delQdisc         = 37
+	requestAck       = 0x5
+	createReplace    = 0x500
+	tcRoot           = 0xffffffff
+	tcaKind          = 1
+	tcaOptions       = 2
+	fqPacketLimit    = 1
+	fqFlowLimit      = 2
+	fqQuantum        = 3
+	fqInitialQuantum = 4
+	fqFlowMaxRate    = 7
+)
+
+func queueRequest(q QueueImage) ([]byte, error) {
+	if q.Index <= 0 || q.Index > math.MaxInt32 {
+		return nil, fmt.Errorf("invalid interface index")
+	}
+	order := binary.NativeEndian
+	// nlmsghdr followed by tcmsg. The kernel looks up this ifindex under
+	// RTNL, so a new link taking the same name cannot receive the change.
+	msg := make([]byte, 36)
+	order.PutUint32(msg[8:], 1)
+	order.PutUint32(msg[20:], uint32(q.Index))
+	order.PutUint32(msg[28:], tcRoot)
+	if q.Handle == "0:" {
+		order.PutUint16(msg[4:], delQdisc)
+		order.PutUint16(msg[6:], requestAck)
+	} else {
+		handle, err := strconv.ParseUint(strings.TrimSuffix(q.Handle, ":"), 16, 16)
+		if err != nil || handle == 0 {
+			return nil, fmt.Errorf("invalid fq handle %q", q.Handle)
+		}
+		order.PutUint16(msg[4:], newQdisc)
+		order.PutUint16(msg[6:], requestAck|createReplace)
+		order.PutUint32(msg[24:], uint32(handle)<<16)
+		msg = order.AppendUint16(msg, 7)
+		msg = order.AppendUint16(msg, tcaKind)
+		msg = append(msg, 'f', 'q', 0, 0)
+		options := len(msg)
+		msg = order.AppendUint16(msg, 0)
+		msg = order.AppendUint16(msg, tcaOptions)
+		for _, attr := range []struct {
+			name string
+			kind uint16
+		}{
+			{"limit", fqPacketLimit}, {"flow_limit", fqFlowLimit}, {"quantum", fqQuantum},
+			{"initial_quantum", fqInitialQuantum}, {"maxrate", fqFlowMaxRate},
+		} {
+			value, ok := q.Options[attr.name]
+			if attr.kind == fqFlowMaxRate {
+				if !ok {
+					value = unlimitedRate
+				}
+				value /= 8
+			} else if !ok {
+				continue
+			}
+			if value > math.MaxUint32 {
+				return nil, fmt.Errorf("fq %s out of range", attr.name)
+			}
+			msg = order.AppendUint16(msg, 8)
+			msg = order.AppendUint16(msg, attr.kind)
+			msg = order.AppendUint32(msg, uint32(value))
+		}
+		order.PutUint16(msg[options:], uint16(len(msg)-options))
+	}
+	order.PutUint32(msg, uint32(len(msg)))
+	return msg, nil
+}
+
+func queueAck(reply []byte, kind uint16) error {
+	order := binary.NativeEndian
+	// NLMSG_ERROR contains a signed errno and the echoed request header.
+	if len(reply) < 36 || order.Uint32(reply) != uint32(len(reply)) || order.Uint16(reply[4:]) != 2 || order.Uint32(reply[8:]) != 1 || order.Uint16(reply[24:]) != kind {
+		return fmt.Errorf("unexpected qdisc netlink acknowledgement")
+	}
+	if status := int32(order.Uint32(reply[16:])); status != 0 {
+		return fmt.Errorf("qdisc netlink: %w", syscall.Errno(-status))
+	}
+	return nil
+}

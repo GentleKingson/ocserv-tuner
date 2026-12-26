@@ -11,7 +11,16 @@ type Group struct {
 	Flows       int
 	BPS, Spread float64
 }
+
+// TunnelPath is observed by the server, never copied from the client summary.
+type TunnelPath struct {
+	Device, Identity, Peer, Source string
+	Index                          int
+	Collected                      time.Time
+}
+
 type Summary struct {
+	Tunnel                                               *TunnelPath `json:",omitempty"`
 	Groups                                               []Group
 	ResumeMS                                             float64
 	LoadedValid, LossValid, ResumeValid                  bool
@@ -26,6 +35,7 @@ type Summary struct {
 	Server                                               Resources
 }
 type Comparison struct {
+	Trial                                  string `json:",omitempty"`
 	ID, Transaction, Mode, Verdict, Reason string
 	Before, After                          Summary
 	ThroughputPercent, LossPercent         *float64
@@ -40,6 +50,24 @@ func median(x []float64) float64 {
 	return (v[len(v)/2] + v[(len(v)-1)/2]) / 2
 }
 func Summarize(samples []Sample) Summary {
+	samples = slices.Clone(samples)
+	var hasFixed, hasLegacy bool
+	for i := range samples {
+		v := &samples[i]
+		if v.Round.Direction == "udp" {
+			if v.Sustained {
+				return Summary{Samples: samples, Engine: "native"}
+			}
+			hasLegacy = true
+			continue
+		}
+		v.Short = !v.Sustained && v.Duration > 0 && v.Duration < time.Second
+		hasFixed = hasFixed || v.Sustained
+		hasLegacy = hasLegacy || !v.Sustained
+	}
+	if hasFixed && hasLegacy {
+		return Summary{Samples: samples, Engine: "native"}
+	}
 	s := Summary{Samples: samples, Complete: len(samples) > 0, Engine: "native"}
 	var rates, tail, loss, cpu, jitter, loaded, resume []float64
 	type key struct {
@@ -50,7 +78,7 @@ func Summarize(samples []Sample) Summary {
 	var order []key
 	for _, v := range samples {
 		r := v.Round
-		if v.Status != "complete" || v.Duration <= 0 || r.Direction != "udp" && (v.Warmup <= 0 || v.Bytes != r.Bytes) || len(samples) > 0 && r.Outer != samples[0].Round.Outer {
+		if v.Status != "complete" || v.Duration <= 0 || r.Direction != "udp" && !v.validTCP() || len(samples) > 0 && r.Outer != samples[0].Round.Outer {
 			s.Complete = false
 		}
 		s.Outer = r.Outer
@@ -120,6 +148,7 @@ func measured(s Summary) Summary {
 	}
 	m := Summarize(s.Samples)
 	m.Complete = m.Complete && s.Complete
+	m.Tunnel = s.Tunnel
 	m.Engine, m.Load, m.Server, m.ExpectedDTLS = s.Engine, s.Load, s.Server, s.ExpectedDTLS
 	return m
 }
@@ -128,6 +157,16 @@ func Compare(a, b Summary, mode string) Comparison {
 	balanced := mode == "balanced" || mode == "auto"
 	loadedComparable, tailComparable := true, true
 	c := Comparison{Before: a, After: b, Mode: mode, Verdict: "Inconclusive", Reason: "missing or incompatible samples"}
+	if a.Tunnel != nil || b.Tunnel != nil {
+		if a.Tunnel == nil || b.Tunnel == nil {
+			return c
+		}
+		x, y := *a.Tunnel, *b.Tunnel
+		x.Collected = y.Collected
+		if x != y {
+			return c
+		}
+	}
 	if a.Path == "B" && (a.Outer != "TLS" && a.Outer != "DTLS" || b.Outer != "TLS" && b.Outer != "DTLS") {
 		return c
 	}
@@ -152,7 +191,7 @@ func Compare(a, b Summary, mode string) Comparison {
 		if (x.Loss.Sent > 0) != (y.Loss.Sent > 0) || (x.Resume.Count > 0) != (y.Resume.Count > 0) {
 			return c
 		}
-		if r != y.Round || x.Status != y.Status {
+		if x.Sustained != y.Sustained || r != y.Round || x.Status != y.Status {
 			return c
 		}
 	}

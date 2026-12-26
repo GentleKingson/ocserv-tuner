@@ -38,3 +38,26 @@ func TestQueueRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestTunnelQueueRoundTrip(t *testing.T) {
+	var q QueueImage
+	if err := json.Unmarshal([]byte(`{"Device":"vpns0","Index":3,"Identity":"boot/net:[7]/501","Tunnel":true,"Kind":"fq","Handle":"8051:","Options":{"maxrate":240000000},"Classes":[],"Filters":[],"Ingress":[]}`), &q); err != nil {
+		t.Fatal(err)
+	}
+	args, err := Rebuild(q)
+	if err != nil || !reflect.DeepEqual(args, [][]string{{"qdisc", "replace", "dev", "vpns0", "root", "handle", "8051:", "fq", "maxrate", "240000000bit"}}) {
+		t.Fatal(args, err)
+	}
+	delete(q.Options, "maxrate")
+	args, err = Rebuild(q)
+	if err != nil || args[0][len(args[0])-1] != "34359738360bit" {
+		t.Fatal(args, err)
+	}
+}
+
+func TestTunnelQueueRejectImplicitFQ(t *testing.T) {
+	q := QueueImage{Device: "vpns0", Index: 3, Tunnel: true, Identity: "boot/net:[7]/501", Kind: "fq", Handle: "0:", Options: map[string]uint64{"quantum": 3000}, Classes: []byte("[]"), Filters: []byte("[]"), Ingress: []byte("[]")}
+	if _, err := Rebuild(q); err == nil {
+		t.Fatal("zero handle fq cannot be restored after MTU drift")
+	}
+}

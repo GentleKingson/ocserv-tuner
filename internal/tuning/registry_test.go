@@ -46,3 +46,12 @@ func TestModeEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueConcreteMaxrate(t *testing.T) {
+	spec, _ := Lookup("qdisc")
+	for rate, valid := range map[string]bool{"8": true, "240000000": true, "34359738352": true, "0": false, "9": false, "34359738360": false, "34359738368": false, "240000000bit": false, " 8": false} {
+		if spec.Valid("fq maxrate "+rate) != valid {
+			t.Errorf("unexpected validity for %q", rate)
+		}
+	}
+}

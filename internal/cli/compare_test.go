@@ -8,6 +8,7 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -50,5 +51,39 @@ func TestReconnectDeadline(t *testing.T) {
 	})
 	if e == nil || !restored || calls != 2 || len(delays) != 2 || delays[1] != 300*time.Second {
 		t.Fatal(e, restored, calls, delays)
+	}
+}
+
+func TestFQAutoReport(t *testing.T) {
+	s := benchmark.Summary{Tunnel: &benchmark.TunnelPath{Identity: "private"}}
+	c := benchmark.Comparison{ID: "bench-test", Before: s}
+	shared := shareBenchmark(report.New("benchmark", c)).Data.(benchmark.Comparison)
+	if shared.Before.Tunnel != nil || c.Before.Tunnel == nil {
+		t.Fatal(shared)
+	}
+}
+
+func TestFQAutoCompareSkip(t *testing.T) {
+	p, _ := benchmark.Preset("standard")
+	calls := 0
+	c, e := pairedTrial(t.Context(), nil, p, transaction.Options{Authorized: true, AlternateAccess: true, Temporary: true}, func(context.Context, benchmark.Profile) (benchmark.Summary, error) {
+		calls++
+		return benchmark.Summary{Complete: true}, nil
+	}, func(before benchmark.Summary) (tuning.Plan, error) {
+		if calls != 1 || !before.Complete {
+			t.Fatal("planned before measuring")
+		}
+		return tuning.Plan{Intent: tuning.Intent{Set: map[string]string{"qdisc": "fq-auto"}}, Decisions: []tuning.Decision{{Key: "qdisc", Reason: "no pressure"}}}, nil
+	})
+	if e != nil || calls != 1 || c.Verdict != "Skipped" || c.Reason != "no pressure" || c.Transaction != "" {
+		t.Fatal(c, e)
+	}
+}
+
+func TestFQAutoSkipRedaction(t *testing.T) {
+	c := benchmark.Comparison{Verdict: "Skipped", Reason: "queue secret0: secret0: cannot restore default fq_codel quantum 1500 with current MTU 1334; retry only when quantum matches MTU"}
+	shared := shareBenchmark(report.New("benchmark", c)).Data.(benchmark.Comparison)
+	if strings.Contains(shared.Reason, "secret0") || !strings.Contains(shared.Reason, "quantum") || !strings.Contains(shared.Reason, "MTU") {
+		t.Fatal(shared.Reason)
 	}
 }

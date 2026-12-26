@@ -20,6 +20,9 @@ type Round struct {
 	Controlled, Keepalive                         bool
 }
 type Sample struct {
+	Sustained               bool   `json:",omitempty"`
+	Short                   bool   `json:",omitempty"`
+	WindowBytes             uint64 `json:",omitempty"`
 	Round                   Round
 	Bytes                   uint64
 	Duration, Warmup        time.Duration
@@ -29,11 +32,22 @@ type Sample struct {
 	Loss                    PacketLoss
 	Status, Reason          string
 	Client                  Resources
+	Server                  Resources `json:",omitzero"`
 	ExactPMTU, NATConfirmed bool
 }
 
+// Legacy peers use a one-byte start signal of 1 and omit confirmation.
+// Echoing the byte count in "start" offers receiver confirmation to new peers.
+const (
+	downloadStart   byte = 1
+	downloadConfirm byte = 2
+)
+
 func (s *Session) handle(c net.Conn, f frame) {
 	if f.Kind != "data" || f.Round < 1 || f.Round > s.Profile.Rounds || f.Flows < 1 || f.Flows > s.Profile.Flows || f.Bytes == 0 || f.Bytes > s.Profile.Bytes || f.Direction != "upload" && f.Direction != "download" || s.Profile.Direction != "both" && s.Profile.Direction != f.Direction {
+		return
+	}
+	if f.Sustained != s.Profile.Sustained || f.Sustained && (f.Flows != s.Profile.Flows || f.Bidirectional != (s.Profile.Direction == "both")) {
 		return
 	}
 	if !s.reserve(f.Direction, f.Flows) {
@@ -43,7 +57,12 @@ func (s *Session) handle(c net.Conn, f frame) {
 	if s.budget.Take(f.Bytes) != f.Bytes {
 		return
 	}
-	if writeFrame(c, frame{Kind: "start", Seq: f.Seq}) != nil {
+	group := s.beginGroup(f)
+	if writeFrame(c, frame{Kind: "start", Sustained: f.Sustained, Seq: f.Seq, Bytes: f.Bytes}) != nil {
+		return
+	}
+	if f.Sustained {
+		s.handleWindow(c, f, group)
 		return
 	}
 	if f.Direction == "download" {
@@ -51,15 +70,25 @@ func (s *Session) handle(c net.Conn, f frame) {
 		if _, e := io.ReadFull(c, goByte[:]); e != nil {
 			return
 		}
-		if send(s.ctx, c, f.Bytes, s.Profile.streamRate(), uint64(f.Flows)) == nil {
-			s.record(f)
-			writeFrame(c, frame{Kind: "sent", Seq: f.Seq, Bytes: f.Bytes})
+		if goByte[0] != downloadStart && goByte[0] != downloadConfirm {
+			return
 		}
+		if send(s.ctx, c, f.Bytes, s.Profile.streamRate(), uint64(f.Flows)) != nil {
+			return
+		}
+		if goByte[0] == downloadConfirm {
+			ack, err := readFrame(c)
+			if err != nil || ack.Kind != "received" || ack.Seq != f.Seq || ack.Bytes != f.Bytes {
+				return
+			}
+		}
+		s.record(group, f, f.Bytes, goByte[0] == downloadConfirm)
+		writeFrame(c, frame{Kind: "sent", Seq: f.Seq, Bytes: f.Bytes})
 		return
 	}
 	n, e := io.CopyN(io.Discard, c, int64(f.Bytes))
 	if e == nil {
-		s.record(f)
+		s.record(group, f, f.Bytes, true)
 		writeFrame(c, frame{Kind: "received", Bytes: uint64(n), Seq: f.Seq})
 	}
 }
@@ -98,7 +127,7 @@ func send(ctx context.Context, c net.Conn, n, rate, flows uint64) error {
 	}
 	return nil
 }
-func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, ready chan<- error) (uint64, time.Duration, error) {
+func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, ready chan<- error, received func(), epoch *time.Time, window *uint64) (uint64, time.Duration, error) {
 	elapsed := stopwatch()
 	conn, e := dialTLS(ctx, s.address, s.device, s.config)
 	if e != nil {
@@ -110,10 +139,16 @@ func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, re
 	defer stop()
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
+	signal := downloadStart
 	if e = writeFrame(conn, f); e == nil {
 		var reply frame
 		reply, e = readFrame(conn)
-		if e == nil && (reply.Kind != "start" || reply.Seq != f.Seq) {
+		if reply.Bytes == f.Bytes {
+			signal = downloadConfirm
+		} else {
+			s.legacy.Store(true)
+		}
+		if e == nil && (reply.Sustained != f.Sustained || f.Sustained && signal != downloadConfirm || reply.Kind != "start" || reply.Seq != f.Seq) {
 			e = errFrame
 		}
 	}
@@ -127,13 +162,27 @@ func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, re
 	case <-ctx.Done():
 		return 0, warm, ctx.Err()
 	}
+	if f.Sustained {
+		ack, err := s.streamWindow(ctx, conn, f, *epoch)
+		if err != nil {
+			return 0, warm, err
+		}
+		*window = ack.WindowBytes
+		return ack.Bytes, warm, nil
+	}
 	if f.Direction == "download" {
-		if _, e := conn.Write([]byte{1}); e != nil {
+		if _, e := conn.Write([]byte{signal}); e != nil {
 			return 0, warm, e
 		}
 		n, e := io.CopyN(io.Discard, conn, int64(f.Bytes))
 		if e != nil {
 			return 0, warm, e
+		}
+		received()
+		if signal == downloadConfirm {
+			if e = writeFrame(conn, frame{Kind: "received", Seq: f.Seq, Bytes: uint64(n)}); e != nil {
+				return 0, warm, e
+			}
 		}
 		ack, e := readFrame(conn)
 		if e != nil || ack.Seq != f.Seq || ack.Kind != "sent" || ack.Bytes != f.Bytes {
@@ -148,11 +197,16 @@ func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, re
 	if e != nil || reply.Kind != "received" || reply.Seq != f.Seq || reply.Bytes != f.Bytes {
 		return 0, warm, errFrame
 	}
+	received()
 	return reply.Bytes, warm, nil
 }
 func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 	sample := Sample{Round: r, Status: "invalid"}
 	if s.control == nil || r.Number < 1 || r.Number > s.Profile.Rounds || r.Flows != 1 && r.Flows != 4 && r.Flows != 8 || r.Flows > s.Profile.Flows || r.Bytes < uint64(r.Flows) || r.Bytes > s.Profile.Bytes {
+		return sample, errFrame
+	}
+	sample.Sustained = s.Profile.Sustained
+	if sample.Sustained && (r.Direction != s.Profile.Direction || r.Flows != s.Profile.Flows) {
 		return sample, errFrame
 	}
 	ctx, cancel := context.WithDeadline(parent, s.budget.until)
@@ -197,6 +251,9 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 	if r.Direction == "both" {
 		count *= 2
 	}
+	if sample.Sustained && (r.Bytes < uint64(count) || time.Until(s.budget.until) <= transferTime) {
+		return sample, s.reportBudgetFailure()
+	}
 	ready := make(chan error, count)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -206,6 +263,12 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		err  error
 	}
 	results := make([]result, count)
+	// Closing start publishes the common clock to all streams. Exclude
+	// the final download confirmation round trip from measured goodput.
+	var elapsed func() time.Duration
+	var epoch time.Time
+	windows := make([]uint64, count)
+	durations := make([]time.Duration, count)
 	for i := range count {
 		direction := r.Direction
 		if direction == "both" {
@@ -215,9 +278,9 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		if uint64(i) < r.Bytes%uint64(count) {
 			n++
 		}
-		f := frame{Bidirectional: r.Direction == "both", Kind: "data", Token: s.key, ID: s.cred.ID, Seq: s.seq.Add(1), Round: r.Number, Flows: r.Flows, Bytes: n, Direction: direction}
+		f := frame{Sustained: sample.Sustained, Bidirectional: r.Direction == "both", Kind: "data", Token: s.key, ID: s.cred.ID, Seq: s.seq.Add(1), Round: r.Number, Flows: r.Flows, Bytes: n, Direction: direction}
 		wg.Go(func() {
-			a, b, e := s.stream(ctx, f, start, ready)
+			a, b, e := s.stream(ctx, f, start, ready, func() { durations[i] = elapsed() }, &epoch, &windows[i])
 			results[i] = result{a, b, e}
 			if e != nil {
 				cancel()
@@ -229,7 +292,15 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 			cancel()
 		}
 	}
-	elapsed := stopwatch()
+	// TLS setup may have used the last part of the window budget.
+	// Cancel waiting streams without broadcasting the start signal.
+	if sample.Sustained && ctx.Err() == nil && time.Until(s.budget.until) <= transferTime {
+		cancel()
+		wg.Wait()
+		return sample, s.reportBudgetFailure()
+	}
+	epoch = time.Now()
+	elapsed = stopwatch()
 	close(start)
 	finished := make(chan struct{})
 	loaded := make(chan Latency, 1)
@@ -241,7 +312,13 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 				loaded <- Statistics(timings, len(timings)+1)
 				return
 			}
-			timings = append(timings, start())
+			if !sample.Sustained || time.Since(epoch) >= warmupTime && time.Since(epoch) < transferTime {
+				timings = append(timings, start())
+			}
+			if sample.Sustained && time.Since(epoch) >= transferTime {
+				loaded <- Statistics(timings, len(timings))
+				return
+			}
 			select {
 			case <-finished:
 				loaded <- Statistics(timings, len(timings))
@@ -251,10 +328,18 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		}
 	}()
 	wg.Wait()
-	sample.Duration = elapsed()
+	for _, d := range durations {
+		sample.Duration = max(sample.Duration, d)
+	}
 	close(finished)
 	sample.Loaded = <-loaded
 	for _, res := range results {
+		if res.err == errSustainedBudget {
+			return sample, res.err
+		}
+	}
+	for i, res := range results {
+		sample.WindowBytes += windows[i]
 		if res.err != nil {
 			return sample, res.err
 		}
@@ -266,6 +351,16 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 		return sample, fmt.Errorf("path changed")
 	}
 	sample.BPS = Goodput(sample.Bytes, sample.Duration)
+	if sample.Sustained {
+		if sample.WindowBytes == 0 {
+			return sample, s.reportBudgetFailure()
+		}
+		sample.Warmup = warmupTime
+		sample.Duration = windowTime
+		sample.BPS = Goodput(sample.WindowBytes, windowTime)
+	} else {
+		sample.Short = sample.Duration < time.Second
+	}
 	sample.Status = "complete"
 	sample.Client = resourceDelta(path, after)
 	return sample, nil

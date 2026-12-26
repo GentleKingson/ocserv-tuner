@@ -1,0 +1,84 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/GentleKingson/ocserv-tuner/internal/benchmark"
+	"github.com/GentleKingson/ocserv-tuner/internal/network"
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
+	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
+)
+
+func readBaseline(root, id string) (benchmark.Summary, error) {
+	var empty benchmark.Summary
+	if !filepath.IsAbs(root) || !reportID(id) {
+		return empty, errArgs
+	}
+	root = filepath.Clean(root)
+	dir := filepath.Join(root, id)
+	file := filepath.Join(dir, "comparison.json")
+	// Check parents before descending. A privileged reader must not follow
+	// symlinks or allow another user to replace an ancestor during validation.
+	path := string(filepath.Separator)
+	for part := range strings.SplitSeq(strings.TrimPrefix(file, path), path) {
+		path = filepath.Join(path, part)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return empty, err
+		}
+		owner := int(info.Sys().(*syscall.Stat_t).Uid)
+		private := path == file || path == root || path == dir
+		if private && (owner != os.Geteuid() || info.Mode().Perm()&077 != 0) ||
+			owner != 0 && owner != os.Geteuid() || info.Mode().Perm()&022 != 0 && info.Mode()&os.ModeSticky == 0 ||
+			path == file && (!info.Mode().IsRegular() || info.Size() > 1<<20) || path != file && !info.IsDir() {
+			return empty, fmt.Errorf("unsafe baseline path %s", path)
+		}
+	}
+	c, err := readBenchmark(root, id)
+	if err != nil {
+		return empty, err
+	}
+	return c.Before, nil
+}
+
+func tunnelPath(ctx context.Context, device, source, peer string) (benchmark.TunnelPath, error) {
+	var path benchmark.TunnelPath
+	if !network.RouteMatches(ctx, system.Exec, device, source, peer) {
+		return path, fmt.Errorf("unexpected server route to peer")
+	}
+	index, identity, err := network.TunnelLink(device)
+	if err != nil {
+		return path, err
+	}
+	return benchmark.TunnelPath{Device: device, Index: index, Identity: identity, Peer: peer, Source: source}, nil
+}
+
+func downloadEvidence(ctx context.Context, run system.Command, s benchmark.Summary, q network.QueueImage, flows uint64) tuning.FQBaseline {
+	t := s.Tunnel
+	if t == nil || !s.Complete || s.Engine != "native" || s.Path != "B" || s.Outer != "DTLS" || t.Device != q.Device || t.Index != q.Index || t.Identity != q.Identity || !network.RouteMatches(ctx, run, t.Device, t.Source, t.Peer) {
+		return tuning.FQBaseline{Reason: "missing or mismatched paired DTLS tunnel baseline"}
+	}
+	// Use the most recent matching download. A later clean round supersedes
+	// earlier pressure, even when the report contains several flow counts.
+	var latest benchmark.Sample
+	for _, v := range s.Samples {
+		r := v.Round
+		if r.Direction == "download" && r.Flows > 0 && uint64(r.Flows) == flows && r.Number > latest.Round.Number {
+			latest = v
+		}
+	}
+	r, idle := latest.Round, latest.RTT
+	if r.Path != "B" || r.Outer != "DTLS" || r.Target != t.Source || latest.Status != "complete" || idle.Count < 1 || idle.P50 <= 0 || idle.P50 > float64(r.Duration)/float64(time.Millisecond) {
+		return tuning.FQBaseline{Reason: "missing matching DTLS download, flow count or idle RTT"}
+	}
+	return tuning.FQBaseline{
+		Identity: t.Identity, Peer: t.Peer, Source: t.Source, Collected: t.Collected,
+		Flows: flows, RTT: time.Duration(idle.P50 * float64(time.Millisecond)), Pressure: latest.DownloadPressure(),
+	}
+}

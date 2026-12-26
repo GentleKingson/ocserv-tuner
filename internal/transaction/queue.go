@@ -3,6 +3,7 @@ package transaction
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,12 +15,19 @@ import (
 
 func (a Adapter) queue(ctx context.Context, op tuning.Operation, persistent bool) (Entry, error) {
 	en := Entry{Operation: op, Persistent: persistent}
-	q, e := network.ReadQueue(ctx, a.Run, op.Scope.Device)
+	q, e := network.ReadQueueAt(ctx, a.Run, op.Scope.Device, a.Root)
 	if e != nil {
 		return en, e
 	}
 	if q.Index != op.Scope.Index {
 		return en, ErrDrift
+	}
+	if q.Tunnel {
+		if persistent || op.Scope.Identity == "" || op.Scope.Identity != q.Identity || !strings.HasPrefix(q.Identity, op.Scope.Host+"/"+op.Scope.Namespace+"/") {
+			return en, ErrDrift
+		}
+	} else if op.Scope.Identity != "" || strings.HasPrefix(op.Target, "fq maxrate ") {
+		return en, ErrAuthorization
 	}
 	if persistent {
 		if _, e = a.Run(ctx, "systemctl", "is-enabled", "--quiet", "ocserv-tuner-qdisc.service"); e != nil {
@@ -40,13 +48,33 @@ func (a Adapter) queue(ctx context.Context, op tuning.Operation, persistent bool
 		en.Next, e = json.Marshal(q)
 		return en, e
 	}
-	if q.Kind != op.Before {
+	if q.Value() != op.Before && (q.Tunnel || q.Kind != op.Before) {
 		return en, ErrDrift
 	}
 	en.Queue = &q
 	next := q
 	next.Kind, _, _ = strings.Cut(op.Target, " ")
 	next.Options = map[string]uint64{}
+	if q.Tunnel {
+		// Journal the exact root before tc runs, so Undo can also recover
+		// a completed write whose applied record was never flushed.
+		if q.Kind == "fq" {
+			next.Options = maps.Clone(q.Options)
+			delete(next.Options, "maxrate")
+		} else {
+			next.Options = map[string]uint64{"limit": 10000, "flow_limit": 100, "quantum": 2 * q.MTU, "initial_quantum": 10 * q.MTU}
+		}
+		if q.Handle == "0:" {
+			next.Handle = "7f01:"
+		}
+		if rate, ok := strings.CutPrefix(op.Target, "fq maxrate "); ok {
+			n, err := strconv.ParseUint(rate, 10, 64)
+			if err != nil {
+				return en, err
+			}
+			next.Options["maxrate"] = n
+		}
+	}
 	if next.Kind == "cake" {
 		n, e := strconv.ParseUint(strings.TrimPrefix(op.Target, "cake "), 10, 64)
 		if e != nil {
@@ -65,9 +93,29 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 	if en.Queue == nil || en.Desired == nil {
 		return ErrIntegrity
 	}
-	q, e := network.ReadQueue(ctx, a.Run, en.Queue.Device)
+	if phase == Undo && a.Boot && !en.Persistent && en.Queue.Tunnel {
+		// A TUN root cannot survive a reboot. The same name may now belong
+		// to a different session, which recovery must leave untouched.
+		current, err := system.Read(filepath.Join(a.Root, "proc/sys/kernel/random/boot_id"))
+		if err != nil {
+			return err
+		}
+		old := en.Operation.Scope.Host
+		if current != "" && old != "" && current != old && strings.HasPrefix(en.Queue.Identity, old+"/") {
+			return nil
+		}
+	}
+	q, e := network.ReadQueueAt(ctx, a.Run, en.Queue.Device, a.Root)
 	if e != nil {
 		return e
+	}
+	// Explicit fq restores both quanta from the journal. Unlike an implicit
+	// root, its options do not depend on the newly negotiated TUN MTU.
+	if phase == Undo && en.Queue.Tunnel && en.Queue.Kind == "fq" && en.Desired.Kind == "fq" &&
+		en.Queue.Handle != "" && en.Queue.Handle != "0:" && en.Queue.Handle == en.Desired.Handle {
+		original, desired := *en.Queue, *en.Desired
+		original.MTU, desired.MTU = q.MTU, q.MTU
+		en.Queue, en.Desired = &original, &desired
 	}
 	if !q.SameDevice(*en.Queue) {
 		return ErrDrift
@@ -77,14 +125,33 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 		if !q.Equal(*en.Queue) {
 			return ErrDrift
 		}
-		if e = network.SetQueue(ctx, a.Run, *en.Desired); e != nil {
+		writeCtx := ctx
+		var check func() error
+		if intent := en.fqTrial; intent != nil {
+			if !q.Tunnel {
+				return ErrDrift
+			}
+			// The netlink send must also respect expiry during the final
+			// identity read and socket setup. Readback and Undo use their own contexts.
+			var cancel context.CancelFunc
+			writeCtx, cancel = context.WithDeadline(ctx, intent.Baseline.Expires())
+			defer cancel()
+			check = func() error {
+				b := intent.Baseline
+				if !network.RouteMatches(writeCtx, a.Run, q.Device, b.Source, b.Peer) || !intent.MatchesFQTrial(en.Operation) {
+					return ErrDrift
+				}
+				return nil
+			}
+		}
+		if e = a.sendQueue.SetQueueCheckedAt(writeCtx, a.Run, *en.Desired, &q, a.Root, check); e != nil {
 			return e
 		}
-		actual, e := network.ReadQueue(ctx, a.Run, q.Device)
+		actual, e := network.ReadQueueAt(ctx, a.Run, q.Device, a.Root)
 		if e != nil {
 			return e
 		}
-		if !actual.SameDevice(q) || actual.Kind != en.Desired.Kind {
+		if !actual.SameDevice(q) || actual.Kind != en.Desired.Kind || q.Tunnel && !actual.Equal(*en.Desired) {
 			return ErrDrift
 		}
 		for k, v := range en.Desired.Options {
@@ -105,10 +172,10 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 		if !q.Equal(*en.Desired) {
 			return ErrDrift
 		}
-		if e = network.SetQueue(ctx, a.Run, *en.Queue); e != nil {
+		if e = a.sendQueue.SetQueueIfAt(ctx, a.Run, *en.Queue, &q, a.Root); e != nil {
 			return e
 		}
-		actual, e := network.ReadQueue(ctx, a.Run, q.Device)
+		actual, e := network.ReadQueueAt(ctx, a.Run, q.Device, a.Root)
 		if e != nil {
 			return e
 		}
@@ -134,7 +201,7 @@ func (s *Store) ReapplyQueue(ctx context.Context) error {
 		return e
 	}
 	var q network.QueueImage
-	if json.Unmarshal(img.Data, &q) != nil {
+	if json.Unmarshal(img.Data, &q) != nil || q.Tunnel {
 		return ErrIntegrity
 	}
 	return network.SetQueue(ctx, system.Exec, q)

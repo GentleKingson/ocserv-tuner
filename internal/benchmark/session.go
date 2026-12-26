@@ -28,9 +28,15 @@ type credential struct {
 	Cert           []byte
 	Expires        time.Time
 }
+type TunnelProbe func(context.Context, netip.Addr) (TunnelPath, error)
+
 type Session struct {
+	tunnel     TunnelProbe
+	legacy     atomic.Bool
+	exhausted  atomic.Bool
 	device     string
-	receipts   map[receipt]traffic
+	receipts   map[receipt]*traffic
+	snapshot   func() system.Path
 	active     map[string]int
 	fanout     map[string]int
 	udpSent    atomic.Uint64
@@ -75,6 +81,10 @@ func (s *Session) acceptUDP(addr netip.AddrPort, key string) bool {
 	return s.ctx.Err() == nil && s.key != "" && s.key == key && addr == s.udpPeer && addr.Addr().Unmap() == s.peer
 }
 func Listen(ctx context.Context, bind netip.Addr, p Profile) (*Session, error) {
+	return ListenWithTunnel(ctx, bind, p, nil)
+}
+
+func ListenWithTunnel(ctx context.Context, bind netip.Addr, p Profile, probe TunnelProbe) (*Session, error) {
 	if e := p.Validate(); e != nil {
 		return nil, e
 	}
@@ -103,6 +113,8 @@ func Listen(ctx context.Context, bind netip.Addr, p Profile) (*Session, error) {
 	}
 	child, cancel := context.WithCancel(ctx)
 	s := &Session{Profile: p, ctx: child, cancel: cancel, ln: l, udp: udp, address: l.Addr().String(), cred: credential{rand.Text(), rand.Text(), fmt.Sprintf("%x", sha256.Sum256(der)), der, now.Add(5 * time.Minute)}, budget: NewBudget(p.Bytes), used: map[uint64]bool{}, closed: make(chan struct{})}
+	s.tunnel = probe
+	s.snapshot = system.ResourceSnapshot
 	s.transfer = s.handle
 	s.wg.Go(s.serveUDP)
 	s.wg.Go(s.serve)
@@ -162,6 +174,15 @@ func (s *Session) serve() {
 				defer timer.Stop()
 				c.SetDeadline(s.budget.until)
 				var start system.Path
+				var tunnel TunnelPath
+				collected := time.Now().UTC()
+				if s.tunnel != nil {
+					var err error
+					tunnel, err = s.tunnel(s.ctx, peer)
+					if err != nil {
+						return
+					}
+				}
 				if runtime.GOOS == "linux" {
 					var err error
 					start, err = system.Route(s.ctx, peer)
@@ -180,6 +201,10 @@ func (s *Session) serve() {
 				}
 				for seq := uint64(1); ; seq++ {
 					msg, e := readFrame(c)
+					if e == nil && msg.ID == f.ID && msg.Seq == seq && msg.Kind == "budget" && s.Profile.Sustained {
+						s.exhausted.Store(true)
+						return
+					}
 					if e == nil && msg.ID == f.ID && msg.Seq == seq && msg.Kind == "finish" && msg.Bytes > 0 && msg.Bytes <= 256<<10 {
 						raw := make([]byte, msg.Bytes)
 						var summary Summary
@@ -196,6 +221,14 @@ func (s *Session) serve() {
 								return
 							}
 							result.Server = resourceDelta(start, end)
+						}
+						if s.tunnel != nil {
+							end, err := s.tunnel(s.ctx, peer)
+							if err != nil || end != tunnel {
+								return
+							}
+							tunnel.Collected = collected
+							result.Tunnel = &tunnel
 						}
 						s.result = result
 						writeFrame(c, frame{Kind: "done"})

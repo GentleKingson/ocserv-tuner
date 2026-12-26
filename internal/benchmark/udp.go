@@ -62,6 +62,9 @@ func validTag(key string, b []byte) bool {
 	return hmac.Equal(b[:32], m.Sum(nil))
 }
 func (s *Session) serveUDP() {
+	if s.Profile.Sustained {
+		return
+	}
 	b := make([]byte, 1501)
 	var peer netip.AddrPort
 	var challenge string

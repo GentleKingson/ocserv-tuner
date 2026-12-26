@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -12,15 +13,17 @@ func (s *Session) Run(ctx context.Context, device, outer string, count int) (Sum
 	p := s.Profile
 	var samples []Sample
 	flows := []int{1}
-	if p.Flows > 1 {
+	if p.Sustained {
+		flows = []int{p.Flows}
+	} else if p.Flows > 1 {
 		flows = append(flows, p.Flows)
 	}
 	directions := []string{p.Direction}
-	if p.Direction == "both" && p.Name != "quick" && p.Name != "stability" {
+	if !p.Sustained && p.Direction == "both" && p.Name != "quick" && p.Name != "stability" {
 		directions = []string{"download", "upload", "both"}
 	}
 	total := len(flows) * len(directions)
-	if p.Name == "full" && p.Rate > 0 && p.Direction == "both" {
+	if !p.Sustained && p.Name == "full" && p.Rate > 0 && p.Direction == "both" {
 		total++
 	}
 	per := p.Bytes / uint64(total*p.Rounds)
@@ -75,6 +78,16 @@ func (s *Session) Run(ctx context.Context, device, outer string, count int) (Sum
 }
 func (s *Session) Finish(summary Summary) error {
 	s.control.SetDeadline(s.budget.until)
+	if s.legacy.Load() {
+		summary.Samples = slices.Clone(summary.Samples)
+		summary.Server.UDPOverflows, summary.Server.Timeouts = nil, nil
+		for i := range summary.Samples {
+			v := &summary.Samples[i]
+			v.Client.UDPOverflows, v.Client.Timeouts = nil, nil
+			v.Short = false
+			v.Server = Resources{}
+		}
+	}
 	data, e := json.Marshal(summary)
 	if e != nil || len(data) > 256<<10 {
 		return errFrame
@@ -93,6 +106,9 @@ func (s *Session) Finish(summary Summary) error {
 }
 func (s *Session) Result() (Summary, error) {
 	<-s.closed
+	if s.exhausted.Load() {
+		return Summary{}, errSustainedBudget
+	}
 	if !s.result.Complete {
 		return Summary{}, fmt.Errorf("benchmark interrupted or expired")
 	}

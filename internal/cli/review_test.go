@@ -72,3 +72,24 @@ func TestBenchmarkShowRedacted(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadEvidenceMarkdown(t *testing.T) {
+	sample := benchmark.Sample{Round: benchmark.Round{Direction: "download", Number: 2, Flows: 4}, Status: "complete", Client: benchmark.Resources{UDPOverflows: new(uint64(3))}, Server: benchmark.Resources{Timeouts: new(uint64(1))}}
+	output := markdown(benchmark.Comparison{Before: benchmark.Summary{Samples: []benchmark.Sample{sample}}})
+	for _, part := range []string{"network namespace", "RcvbufErrors", "TCPTimeouts", "| Before | 2 | 4 | 3 | unknown | 1 | yes |"} {
+		if !strings.Contains(output, part) {
+			t.Fatal(output)
+		}
+	}
+}
+
+func TestShortAndSustainedMarkdown(t *testing.T) {
+	r := benchmark.Round{Direction: "download", Flows: 4, Number: 1}
+	c := benchmark.Comparison{Before: benchmark.Summary{Samples: []benchmark.Sample{{Round: r, Short: true, Bytes: 500}}}, After: benchmark.Summary{Samples: []benchmark.Sample{{Round: r, Sustained: true, WindowBytes: 400, Bytes: 700}}}}
+	output := markdown(c)
+	for _, want := range []string{"short", "sustained", "400", "700"} {
+		if !strings.Contains(output, want) {
+			t.Fatal(output)
+		}
+	}
+}

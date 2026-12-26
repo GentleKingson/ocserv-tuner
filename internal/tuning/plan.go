@@ -116,7 +116,7 @@ func Build(s system.Snapshot, f []diagnose.Finding, u Intent) (Plan, error) {
 				d.Target = d.Before
 			}
 		}
-		if d.Explicit && d.State != "change" && d.State != "keep" {
+		if d.Explicit && d.State != "change" && d.State != "keep" && !(d.Key == "qdisc" && u.Set[d.Key] == "fq-auto") {
 			return p, fmt.Errorf("%s: %s", d.Key, d.Reason)
 		}
 		if d.State == "change" {

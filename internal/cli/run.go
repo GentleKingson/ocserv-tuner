@@ -134,6 +134,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if fs.NArg() > 0 && !txCommand(command) && command != "benchmark" {
 		return fail(Invalid, fmt.Errorf("unexpected argument %q", fs.Arg(0)))
 	}
+	pf.reports = bo.root
 	*machine = *machine || *format == "json"
 	if command == "recover" {
 		if o.Check != "" {

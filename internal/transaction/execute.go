@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
@@ -93,7 +94,7 @@ func (s *Store) live(id ID, want State) error {
 	return nil
 }
 
-func (s *Store) step(ctx context.Context, id ID, op tuning.Operation, persistent bool) error {
+func (s *Store) step(ctx context.Context, id ID, op tuning.Operation, persistent bool, intent tuning.Intent) error {
 	state, phase := Applying, Trial
 	if persistent {
 		state, phase = Committing, Persist
@@ -126,6 +127,9 @@ func (s *Store) step(ctx context.Context, id ID, op tuning.Operation, persistent
 	}
 	if e = ctx.Err(); e != nil {
 		return e
+	}
+	if phase == Trial && op.Key == "qdisc" && intent.Set["qdisc"] == "fq-auto" {
+		en.fqTrial = &intent
 	}
 	if e = s.Runtime.Execute(ctx, en, phase); e != nil {
 		return e
@@ -167,6 +171,9 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 		sp, ok := tuning.Lookup(op.Key)
 		if !ok || sp.Kind != op.Kind || !validTarget(sp, op) || op.Activation != sp.Activation || op.Risk != sp.Risk {
 			return "", ErrIntegrity
+		}
+		if op.Kind == "qdisc" && (op.Scope.Identity != "" && !o.Temporary || strings.HasPrefix(op.Target, "fq maxrate ") && op.Scope.Identity == "") {
+			return "", ErrAuthorization
 		}
 		if !sp.Valid(op.Target) {
 			snap, err := s.LoadSnapshot(ID(op.Restore))
@@ -213,7 +220,7 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 			return e
 		}
 		for _, op := range p.Operations {
-			if e := s.step(ctx, id, op, false); e != nil {
+			if e := s.step(ctx, id, op, false, p.Intent); e != nil {
 				return e
 			}
 		}
@@ -292,7 +299,7 @@ func (s *Store) Confirm(ctx context.Context, id ID) error {
 			}
 		}
 		for _, op := range p.Operations {
-			if e = s.step(ctx, id, op, true); e != nil {
+			if e = s.step(ctx, id, op, true, p.Intent); e != nil {
 				return e
 			}
 		}

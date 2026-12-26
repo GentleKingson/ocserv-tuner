@@ -282,6 +282,9 @@ func (t txFlags) run(ctx context.Context, cmd string, args []string, pf planFlag
 		if len(p.Operations) == 0 {
 			return report.New(cmd, p), nil
 		}
+		if e = checkTunnelTimer(p, t.opts); e != nil {
+			return env, e
+		}
 		if !t.opts.Authorized && !batch && in != nil {
 			if e = printPlan(stderr, p, zh); e != nil {
 				return env, e
@@ -325,4 +328,21 @@ func outputTransaction(out io.Writer, env report.Envelope, machine bool) error {
 	}
 	_, e = fmt.Fprintln(out, string(b))
 	return e
+}
+
+// Production rollback runs under the system service manager in PID 1's network namespace.
+func checkTunnelTimer(p tuning.Plan, opts transaction.Options) error {
+	for _, op := range p.Operations {
+		if op.Kind != "qdisc" || op.Scope.Identity == "" {
+			continue
+		}
+		ns, err := os.Readlink("/proc/1/ns/net")
+		if err != nil {
+			return err
+		}
+		if !opts.Temporary || ns != op.Scope.Namespace {
+			return fmt.Errorf("%w: tunnel trials need --temporary in the recovery service network namespace", transaction.ErrAuthorization)
+		}
+	}
+	return nil
 }

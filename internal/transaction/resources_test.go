@@ -2,10 +2,14 @@ package transaction
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/network"
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
@@ -221,5 +225,279 @@ func TestDiskTransactionRestore(t *testing.T) {
 		if e != nil || string(b) != want {
 			t.Fatal(string(b), e)
 		}
+	}
+}
+
+func TestTunnelQueueTemporaryOnly(t *testing.T) {
+	s := testStore(t)
+	s.Runtime = fakeRuntime(filepath.Join(t.TempDir(), "unused"))
+	p := trialPlan()
+	p.Operations = []tuning.Operation{{Key: "qdisc", Kind: "qdisc", Activation: "runtime", Risk: "high", Target: "fq maxrate 240000000"}}
+	p.Digest = p.Hash()
+	if id, err := s.Apply(t.Context(), p, Options{Authorized: true, AlternateAccess: true}); id != "" || err != ErrAuthorization {
+		t.Fatalf("unexpected trial %q %v", id, err)
+	}
+}
+
+func TestTunnelQueueRoundTrip(t *testing.T) {
+	const codel = `[{"kind":"fq_codel","handle":"0:","root":true,"refcnt":2,"options":{"limit":10240,"flows":1024,"quantum":1334,"target":4999,"interval":99999,"memory_limit":33554432,"ecn":true,"drop_batch":64}}]`
+	const limited = `[{"kind":"fq","handle":"8051:","root":true,"refcnt":2,"options":{"limit":10000,"flow_limit":100,"buckets":1024,"orphan_mask":1023,"bands":3,"priomap ":[1,2,2,2,1,2,0,0,1,1,1,1,1,1,1,1],"weights ":[589824,196608,65536],"quantum":2668,"initial_quantum":13340,"maxrate":30000000,"low_rate_threshold":68750,"refill_delay":40000,"timer_slack":10000,"horizon":10000000,"horizon_drop":null,"offload_horizon":0}}]`
+	unlimited := strings.Replace(limited, `"maxrate":30000000,`, "", 1)
+	root := t.TempDir()
+	fixtureFile(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	ns := filepath.Join(root, "proc/self/ns/net")
+	if err := os.MkdirAll(filepath.Dir(ns), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("net:[7]", ns); err != nil {
+		t.Fatal(err)
+	}
+	dev := filepath.Join(root, "sys/class/net/vpns0")
+	fixtureFile(t, filepath.Join(dev, "ifindex"), "3")
+	queue, filters := limited, "[]"
+	mtu := 1334
+	writes := 0
+	fail := false
+	a := Adapter{Root: root, Run: func(_ context.Context, cmd string, args ...string) ([]byte, error) {
+		if cmd == "ip" {
+			return fmt.Appendf(nil, `[{"ifname":"vpns0","ifindex":3,"mtu":%d,"link_type":"none","linkinfo":{"info_kind":"tun","info_data":{"type":"tun","persist":false}}}]`, mtu), nil
+		}
+		if args[0] == "-j" {
+			switch args[1] {
+			case "-d":
+				return []byte(queue), nil
+			case "filter":
+				return []byte(filters), nil
+			case "class":
+				return []byte("[]"), nil
+			}
+		}
+		return nil, fmt.Errorf("unexpected name-based write %s %v", cmd, args)
+	}}
+	a.sendQueue = func(_ context.Context, msg []byte) error {
+		writes++
+		order := binary.NativeEndian
+		if len(msg) < 36 || order.Uint32(msg) != uint32(len(msg)) || order.Uint32(msg[20:]) != 3 || order.Uint32(msg[28:]) != 0xffffffff {
+			t.Fatalf("wrong device or parent %x", msg)
+		}
+		switch order.Uint16(msg[4:]) {
+		case 37:
+			if len(msg) != 36 || order.Uint16(msg[6:]) != 5 {
+				t.Fatal("invalid delete", msg)
+			}
+			queue = codel
+		case 36:
+			if len(msg) != 88 || order.Uint16(msg[6:]) != 0x505 || string(msg[40:43]) != "fq\x00" || order.Uint16(msg[44:]) != 44 || order.Uint16(msg[46:]) != 2 {
+				t.Fatal("invalid fq", msg)
+			}
+			for pos, want := range []uint32{10000, 100, 2668, 13340} {
+				attr := msg[48+8*pos:]
+				if order.Uint16(attr) != 8 || order.Uint16(attr[2:]) != uint16(pos+1) || order.Uint32(attr[4:]) != want {
+					t.Fatal("unexpected fq option", attr)
+				}
+			}
+			if order.Uint16(msg[82:]) != 7 {
+				t.Fatal("missing maxrate")
+			}
+			handle := order.Uint32(msg[24:])
+			switch order.Uint32(msg[84:]) {
+			case 0xffffffff:
+				if handle != 0x80510000 {
+					t.Fatal("wrong unlimited handle")
+				}
+				queue = unlimited
+			case 30000000:
+				queue = strings.Replace(limited, "8051:", fmt.Sprintf("%x:", handle>>16), 1)
+			default:
+				t.Fatal("wrong maxrate", msg)
+			}
+		default:
+			t.Fatal("unexpected action", msg)
+		}
+		if fail {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	ctx := t.Context()
+	q, err := network.ReadQueueAt(ctx, a.Run, "vpns0", root)
+	if err != nil || !q.Tunnel || q.Identity == "" || q.Value() != "fq maxrate 240000000" {
+		t.Fatal(q, err)
+	}
+	op := tuning.Operation{Key: "qdisc", Kind: "qdisc", Before: q.Value(), Target: "fq", Scope: tuning.ScopeKey{Device: q.Device, Index: q.Index, Host: "boot", Namespace: "net:[7]", Identity: q.Identity}}
+	if _, err = a.Prepare(ctx, op, true); err == nil {
+		t.Fatal("persistent tunnel")
+	}
+	en, err := a.Prepare(ctx, op, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []Phase{Trial, Verify, Undo} {
+		if err = a.Execute(ctx, en, phase); err != nil {
+			t.Fatal(phase, err)
+		}
+		if phase == Trial && queue != unlimited {
+			t.Fatal(queue)
+		}
+	}
+	if queue != limited {
+		t.Fatal("failed to restore original rate")
+	}
+	t.Run("ExplicitFQMTU", func(t *testing.T) {
+		defer func() { mtu, queue = 1334, limited }()
+		mtu = 1400
+		if err := a.Execute(ctx, en, Trial); !errors.Is(err, ErrDrift) {
+			t.Fatal("trial accepted MTU drift", err)
+		}
+		mtu = 1334
+		if err := a.Execute(ctx, en, Trial); err != nil {
+			t.Fatal(err)
+		}
+		mtu = 1400
+		queue = strings.Replace(unlimited, "2668", "2800", 1)
+		if err := a.Execute(ctx, en, Undo); !errors.Is(err, ErrDrift) {
+			t.Fatal("ignored option drift", err)
+		}
+		queue = unlimited
+		if err := a.Execute(ctx, en, Undo); err != nil || queue != limited || en.Queue.MTU != 1334 || en.Desired.MTU != 1334 {
+			t.Fatal(queue, err)
+		}
+	})
+	for _, bad := range []string{strings.Replace(limited, "30000000", "4294967296", 1), strings.Replace(limited, "orphan_mask", "custom", 1), strings.Replace(limited, "589824", "1", 1)} {
+		queue = bad
+		if _, err = network.ReadQueueAt(ctx, a.Run, "vpns0", root); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	queue = codel
+	defaultPath := filepath.Join(root, "proc/sys/net/core/default_qdisc")
+	if _, err := network.ReadQueueAt(ctx, a.Run, "vpns0", root); err == nil {
+		t.Error("missing default_qdisc accepted")
+	}
+	fixtureFile(t, defaultPath, "fq")
+	if _, err := network.ReadQueueAt(ctx, a.Run, "vpns0", root); err == nil {
+		t.Error("wrong default_qdisc accepted")
+	}
+	fixtureFile(t, defaultPath, "fq_codel\n")
+	filters = "[{}]"
+	if _, err = network.ReadQueueAt(ctx, a.Run, "vpns0", root); err == nil {
+		t.Fatal("filter ignored")
+	}
+	filters = "[]"
+	op.Before, op.Target = "fq_codel", "fq maxrate 240000000"
+	// ocserv negotiated the MTU after the original root was created.
+	queue = strings.Replace(codel, `"quantum":1334`, `"quantum":1500`, 1)
+	if _, err = a.Prepare(ctx, op, false); err == nil || !strings.Contains(err.Error(), "1500") || !strings.Contains(err.Error(), "1334") {
+		t.Errorf("expected diagnostic for unrestorable default root, got %v", err)
+	}
+	queue = codel
+	en, err = a.Prepare(ctx, op, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("ImplicitRootDrift", func(t *testing.T) {
+		defer func() { mtu, queue = 1334, codel; fixtureFile(t, defaultPath, "fq_codel") }()
+		if err := a.Execute(ctx, en, Trial); err != nil {
+			t.Fatal(err)
+		}
+		before := writes
+		mtu = 1400
+		if err := a.Execute(ctx, en, Undo); !errors.Is(err, ErrDrift) || writes != before {
+			t.Fatal("ignored MTU change", err)
+		}
+		mtu = 1334
+		fixtureFile(t, defaultPath, "fq")
+		if err := a.Execute(ctx, en, Undo); err == nil || writes != before {
+			t.Fatal("deleted despite default change", err)
+		}
+	})
+	t.Run("FQAutoFinalSend", func(t *testing.T) {
+		guarded := a
+		intent := tuning.Intent{Device: q.Device, Dedicated: true, QueuePeak: 1, ActiveFlows: 1, Egress: 266666667,
+			Baseline: tuning.FQBaseline{Identity: q.Identity, Flows: 1, Pressure: true, RTT: 80 * time.Millisecond, Source: "10.78.0.1", Peer: "10.78.0.2", Collected: time.Now()}}
+		trial := en
+		trial.fqTrial = &intent
+		reads, routes := 0, 0
+		guarded.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "tc" && args[1] == "-d" {
+				reads++
+			}
+			if name == "ip" && args[1] == "route" {
+				routes++
+				if reads != 2 {
+					t.Fatal("route checked before last queue read", reads)
+				}
+				if routes == 1 {
+					intent.Baseline.Collected = time.Now().Add(-6 * time.Minute)
+				}
+				return []byte(`[{"dev":"vpns0"}]`), nil
+			}
+			return a.Run(ctx, name, args...)
+		}
+		previous := writes
+		if err := guarded.Execute(ctx, trial, Trial); !errors.Is(err, ErrDrift) || routes != 1 || writes != previous {
+			t.Fatal(err, routes, writes)
+		}
+		reads = 0
+		intent.Baseline.Collected = time.Now()
+		guarded.sendQueue = func(ctx context.Context, msg []byte) error {
+			if deadline, ok := ctx.Deadline(); !ok || deadline.After(intent.Baseline.Expires()) {
+				t.Fatal("unbounded trial")
+			}
+			return a.sendQueue(ctx, msg)
+		}
+		if err := guarded.Execute(ctx, trial, Trial); err != nil {
+			t.Fatal(err)
+		}
+		guarded.sendQueue = a.sendQueue
+		intent.Baseline.Collected = time.Now().Add(-6 * time.Minute)
+		if err := guarded.Execute(ctx, trial, Undo); err != nil || routes != 2 || queue != codel {
+			t.Fatal(err, routes, queue)
+		}
+	})
+	t.Run("TUNAfterReboot", func(t *testing.T) {
+		booted := a
+		booted.Boot = true
+		booted.Run = func(context.Context, string, ...string) ([]byte, error) { return nil, os.ErrNotExist }
+		if err := booted.Execute(ctx, en, Undo); err == nil {
+			t.Fatal("ignored same-boot replacement")
+		}
+		path := filepath.Join(root, "proc/sys/kernel/random/boot_id")
+		fixtureFile(t, path, "new-boot")
+		defer fixtureFile(t, path, "boot")
+		if err := booted.Execute(ctx, en, Undo); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	fail = true
+	if err = a.Execute(ctx, en, Trial); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	fail = false
+	if err = a.Execute(ctx, en, Undo); err != nil || queue != codel {
+		t.Fatal(queue, err)
+	}
+	if err = a.Execute(ctx, en, Trial); err != nil {
+		t.Fatal(err)
+	}
+	before := writes
+	if err = os.Rename(dev, dev+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	fixtureFile(t, filepath.Join(dev, "ifindex"), "3")
+	if err = a.Execute(ctx, en, Undo); err == nil || writes != before {
+		t.Fatal("touched replacement", err)
+	}
+}
+
+func TestTunnelQueueExcludedFromBootBaseline(t *testing.T) {
+	s := testStore(t)
+	if err := s.baseline([]tuning.Operation{{Kind: "qdisc", Key: "qdisc", Scope: tuning.ScopeKey{Identity: "boot/net:[7]/501"}}, {Kind: "sysctl", Key: "net.core.rmem_max"}}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.LoadSnapshot("baseline")
+	if err != nil || len(b.Operations) != 1 || b.Operations[0].Kind != "sysctl" {
+		t.Fatal(b, err)
 	}
 }

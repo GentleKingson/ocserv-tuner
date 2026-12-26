@@ -20,7 +20,7 @@ type benchOptions struct {
 	bytes, rate                                                             uint64
 	duration                                                                time.Duration
 	flows, rounds                                                           int
-	yes, direct, compare                                                    bool
+	yes, direct, compare, sustained                                         bool
 }
 
 func (o *benchOptions) bindFlags(fs *flag.FlagSet) {
@@ -38,6 +38,7 @@ func (o *benchOptions) bindFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&o.duration, "duration", 0, "time limit")
 	fs.IntVar(&o.flows, "flows", 0, "streams")
 	fs.IntVar(&o.rounds, "rounds", 0, "rounds")
+	fs.BoolVar(&o.sustained, "sustained", false, "native paired TCP, 1s warmup and 4s measurement")
 	fs.BoolVar(&o.direct, "direct", false, "authorize A")
 	fs.BoolVar(&o.compare, "compare", false, "temporary comparison")
 }
@@ -61,6 +62,10 @@ func (o benchOptions) profile() (benchmark.Profile, error) {
 	}
 	if o.rounds != 0 {
 		p.Rounds = o.rounds
+	}
+	p.Sustained = o.sustained
+	if o.sustained && o.engine != "native" {
+		return p, fmt.Errorf("--sustained needs paired native TCP")
 	}
 	p.Rate = o.rate
 	p.Direction = o.direction
@@ -125,6 +130,8 @@ func (o benchOptions) execute(ctx context.Context, sub string, args []string) (r
 				return env, e
 			}
 			c = benchmark.Compare(c.Before, d.Before, o.mode)
+			// Offline comparisons may read arbitrary files. Never promote them to server evidence.
+			c.Before.Tunnel, c.After.Tunnel = nil, nil
 			c.ID = string(transaction.NewID("bench"))
 			if e = SaveBenchmark(o.root, c); e != nil {
 				return env, e
@@ -135,6 +142,9 @@ func (o benchOptions) execute(ctx context.Context, sub string, args []string) (r
 	}
 	if len(args) > 0 || o.compare {
 		return env, errArgs
+	}
+	if o.sustained && sub != "serve" {
+		return env, fmt.Errorf("--sustained needs benchmark serve")
 	}
 	if sub == "" && o.target == "" {
 		return Diagnose(ctx, CollectOptions{Quick: true})

@@ -19,9 +19,27 @@ func observePath(ctx context.Context, p *Path) {
 	if _, e := os.Stat("/sys/class/net/" + p.Device + "/wireless"); e == nil {
 		p.Metrics["wireless"] = Valid("sysfs", uint64(1))
 	}
+	observeResources(p)
+}
+
+func ResourceSnapshot() Path {
+	p := Path{Metrics: make(map[string]Measurement[uint64])}
+	observeResources(&p)
+	return p
+}
+
+func observeResources(p *Path) {
 	if raw, err := Read("/proc/net/snmp"); err == nil {
+		if n, ok := procCounter(raw, "Udp:", "RcvbufErrors"); ok {
+			p.Metrics["udp_overflows"] = Valid("Udp.RcvbufErrors", n)
+		}
 		if n, ok := tcpRetrans(raw); ok {
 			p.Metrics["retrans"] = Valid("TCP RetransSegs", n)
+		}
+	}
+	if raw, err := Read("/proc/net/netstat"); err == nil {
+		if n, ok := procCounter(raw, "TcpExt:", "TCPTimeouts"); ok {
+			p.Metrics["timeouts"] = Valid("TcpExt.TCPTimeouts", n)
 		}
 	}
 	if raw, e := Read("/proc/stat"); e == nil {
@@ -45,17 +63,21 @@ func observePath(ctx context.Context, p *Path) {
 }
 
 func tcpRetrans(raw string) (uint64, bool) {
+	return procCounter(raw, "Tcp:", "RetransSegs")
+}
+
+func procCounter(raw, section, name string) (uint64, bool) {
 	lines := strings.Split(raw, "\n")
 	for i, line := range lines {
-		if !strings.HasPrefix(line, "Tcp:") || i+1 >= len(lines) {
+		if !strings.HasPrefix(line, section) || i+1 >= len(lines) {
 			continue
 		}
 		keys, values := strings.Fields(line), strings.Fields(lines[i+1])
-		if len(values) != len(keys) || values[0] != "Tcp:" {
+		if len(values) != len(keys) || values[0] != section {
 			return 0, false
 		}
 		for j, key := range keys {
-			if key == "RetransSegs" {
+			if key == name {
 				n, err := strconv.ParseUint(values[j], 10, 64)
 				return n, err == nil
 			}

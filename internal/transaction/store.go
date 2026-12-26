@@ -181,6 +181,11 @@ func (s *Store) baseline(ops []tuning.Operation) error {
 		return e
 	}
 	for _, op := range ops {
+		// Trial journals retain the tunnel image. Keeping a transient interface in
+		// the host baseline would block future snapshots after disconnect.
+		if op.Kind == "qdisc" && op.Scope.Identity != "" {
+			continue
+		}
 		if !slices.ContainsFunc(b.Operations, func(old tuning.Operation) bool { return old.Identity() == op.Identity() }) {
 			b.Operations = append(b.Operations, op)
 		}

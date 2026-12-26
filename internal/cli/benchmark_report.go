@@ -18,7 +18,11 @@ func shareBenchmark(env report.Envelope) report.Envelope {
 		v.Round.Target, v.Round.Device = "", ""
 		env.Data = v
 	case benchmark.Comparison:
+		if v.Verdict == "Skipped" {
+			v.Reason = sharedSkipReason(v.Reason)
+		}
 		for _, s := range []*benchmark.Summary{&v.Before, &v.After} {
+			s.Tunnel = nil
 			s.Target, s.Device = "", ""
 			s.Samples = slices.Clone(s.Samples)
 			for i := range s.Samples {
@@ -74,7 +78,59 @@ func reportID(id string) bool {
 	return strings.HasPrefix(id, "bench-") && strings.Trim(id, "abcdefghijklmnopqrstuvwxyz0123456789-") == "" && len(id) <= 80
 }
 func markdown(c benchmark.Comparison) string {
-	return fmt.Sprintf("# VPN benchmark\n\n%s · %s\n\n| Metric | Before | After |\n|---|---:|---:|\n| Goodput (Mbps) | %.3f | %.3f |\n| P95 (ms) | %.2f | %.2f |\n| Loss (%%) | %.3f | %.3f |\n", c.ID, c.Verdict, c.Before.BPS/1e6, c.After.BPS/1e6, c.Before.P95, c.After.P95, c.Before.Loss, c.After.Loss)
+	var report strings.Builder
+	fmt.Fprintf(&report, "# VPN benchmark\n\n%s · %s\n\n| Metric | Before | After |\n|---|---:|---:|\n| Goodput (Mbps) | %.3f | %.3f |\n| P95 (ms) | %.2f | %.2f |\n| Loss (%%) | %.3f | %.3f |\n", c.ID, c.Verdict, c.Before.BPS/1e6, c.After.BPS/1e6, c.Before.P95, c.After.P95, c.Before.Loss, c.After.Loss)
+	if c.Trial != "" {
+		fmt.Fprintf(&report, "\nTunnel trial: %s\n", c.Trial)
+	}
+	counter := func(value *uint64) string {
+		if value == nil {
+			return "unknown"
+		}
+		return fmt.Sprint(*value)
+	}
+	var windows strings.Builder
+	header := false
+	for _, phase := range []struct {
+		name    string
+		samples []benchmark.Sample
+	}{{"Before", c.Before.Samples}, {"After", c.After.Samples}} {
+		for _, sample := range phase.samples {
+			if sample.Short || sample.Sustained {
+				if windows.Len() == 0 {
+					windows.WriteString("\n## TCP measurements\n\n| Phase | Round | Direction | Flows | Mode | Received bytes | Measured bytes | Measured time |\n|---|---:|---|---:|---|---:|---:|---:|\n")
+				}
+				mode, measured := "short", sample.Bytes
+				if sample.Sustained {
+					mode, measured = "sustained", sample.WindowBytes
+				}
+				fmt.Fprintf(&windows, "| %s | %d | %s | %d | %s | %d | %d | %s |\n", phase.name, sample.Round.Number, sample.Round.Direction, sample.Round.Flows, mode, sample.Bytes, measured, sample.Duration)
+			}
+			if sample.Round.Direction != "download" {
+				continue
+			}
+			if !header {
+				report.WriteString(`
+## Download pressure
+
+Each row uses Linux network namespace deltas from one download. Client UDP receive overflows and server TCP retransmissions or timeouts in the same window indicate correlation only. Other traffic can contribute. Missing or reset counters are unknown.
+
+| Phase | Round | Flows | Client Udp.RcvbufErrors | Server Tcp.RetransSegs | Server TcpExt.TCPTimeouts | Pressure |
+|---|---:|---:|---:|---:|---:|---|
+`)
+				header = true
+			}
+			pressure := "unknown"
+			udp, retrans, timeouts := sample.Client.UDPOverflows, sample.Server.Retrans, sample.Server.Timeouts
+			if sample.DownloadPressure() {
+				pressure = "yes"
+			} else if sample.Status == "complete" && udp != nil && (*udp == 0 || retrans != nil && timeouts != nil) {
+				pressure = "no"
+			}
+			fmt.Fprintf(&report, "| %s | %d | %d | %s | %s | %s | %s |\n", phase.name, sample.Round.Number, sample.Round.Flows, counter(udp), counter(retrans), counter(timeouts), pressure)
+		}
+	}
+	return report.String() + windows.String()
 }
 func readBenchmark(root, id string) (benchmark.Comparison, error) {
 	var c benchmark.Comparison
@@ -89,4 +145,16 @@ func readBenchmark(root, id string) (benchmark.Comparison, error) {
 		return c, fmt.Errorf("invalid benchmark report")
 	}
 	return c, nil
+}
+
+// Queue diagnostics can include interface names, file paths and command errors.
+// Only copy a known explanation into a shared report, including older reports.
+func sharedSkipReason(reason string) string {
+	if !strings.HasPrefix(reason, "queue ") {
+		return reason
+	}
+	if strings.Contains(reason, "cannot restore default fq_codel quantum") {
+		return "cannot restore default fq_codel because quantum differs from MTU"
+	}
+	return "cannot verify a recoverable queue on the selected tunnel"
 }

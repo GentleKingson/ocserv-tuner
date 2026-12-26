@@ -33,3 +33,41 @@ func TestMixedStreamRate(t *testing.T) {
 		t.Fatal("next group rejected")
 	}
 }
+
+func TestDownloadEvidence(t *testing.T) {
+	snapshot := func(udp, timeout uint64) system.Path {
+		return system.Path{Metrics: map[string]system.Measurement[uint64]{
+			"udp_overflows": system.Valid("UDP", udp), "timeouts": system.Valid("TCP", timeout),
+		}}
+	}
+	before, after := snapshot(7, 5), snapshot(10, 6)
+	delta := resourceDelta(before, after)
+	if delta.UDPOverflows == nil || *delta.UDPOverflows != 3 || delta.Timeouts == nil || *delta.Timeouts != 1 {
+		t.Fatal(delta)
+	}
+	client := Resources{UDPOverflows: delta.UDPOverflows}
+	server := Resources{Timeouts: delta.Timeouts}
+	reset := resourceDelta(after, before)
+	if reset.UDPOverflows != nil || reset.Timeouts != nil {
+		t.Fatal("counter reset must be unknown")
+	}
+	for _, tc := range []struct {
+		direction      string
+		client, server Resources
+		want           bool
+	}{
+		{"download", client, server, true},
+		{"download", client, Resources{Retrans: new(uint64(1))}, true},
+		{"upload", client, server, false},
+		{"both", client, server, false},
+		{"download", server, client, false},
+		{"download", reset, server, false},
+		{"download", client, reset, false},
+		{"download", client, Resources{Timeouts: new(uint64(0))}, false},
+	} {
+		s := Sample{Round: Round{Direction: tc.direction}, Status: "complete", Client: tc.client, Server: tc.server}
+		if s.DownloadPressure() != tc.want {
+			t.Errorf("unexpected evidence for %+v", tc)
+		}
+	}
+}

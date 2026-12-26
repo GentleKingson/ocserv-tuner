@@ -8,27 +8,39 @@ import (
 	"time"
 )
 
+type FQBaseline struct {
+	Identity, Peer, Source, Reason string
+	Collected                      time.Time
+	Flows                          uint64
+	RTT                            time.Duration
+	Pressure                       bool
+}
+
 type Intent struct {
-	Dedicated    bool              `json:"dedicated_host"`
-	Device       string            `json:"device"`
-	Egress       uint64            `json:"controlled_egress_bps"`
-	QueuePeak    uint64            `json:"queue_peak_bytes"`
-	UnitBytes    map[string]uint64 `json:"bytes_per_unit"`
-	Mode         Mode              `json:"mode"`
-	Module       string            `json:"module"`
-	Exclude      []string          `json:"exclude"`
-	Set          map[string]string `json:"set"`
-	Download     uint64            `json:"download"`
-	Upload       uint64            `json:"upload"`
-	RTT          time.Duration     `json:"rtt"`
-	Clients      uint64            `json:"clients"`
-	MemoryBudget uint64            `json:"memory_budget"`
+	ActiveFlows    uint64            `json:"active_flows,omitempty"`
+	TunnelIdentity string            `json:"-"`
+	Baseline       FQBaseline        `json:"-"`
+	Dedicated      bool              `json:"dedicated_host"`
+	Device         string            `json:"device"`
+	Egress         uint64            `json:"controlled_egress_bps"`
+	QueuePeak      uint64            `json:"queue_peak_bytes"`
+	UnitBytes      map[string]uint64 `json:"bytes_per_unit"`
+	Mode           Mode              `json:"mode"`
+	Module         string            `json:"module"`
+	Exclude        []string          `json:"exclude"`
+	Set            map[string]string `json:"set"`
+	Download       uint64            `json:"download"`
+	Upload         uint64            `json:"upload"`
+	RTT            time.Duration     `json:"rtt"`
+	Clients        uint64            `json:"clients"`
+	MemoryBudget   uint64            `json:"memory_budget"`
 }
 type ScopeKey struct {
 	Host      string `json:"host"`
 	Namespace string `json:"namespace,omitempty"`
 	Device    string `json:"device,omitempty"`
 	Index     int    `json:"ifindex,omitempty"`
+	Identity  string `json:"identity,omitempty"`
 	Service   string `json:"service,omitempty"`
 	Config    string `json:"config,omitempty"`
 }
@@ -115,6 +127,10 @@ func (s Spec) Valid(v string) bool {
 	case "cc":
 		return v == "bbr" || v == "cubic"
 	case "queue":
+		if rate, ok := strings.CutPrefix(v, "fq maxrate "); ok {
+			n := number(rate)
+			return n > 0 && n%8 == 0 && n < 34359738360
+		}
 		return v == "fq" || v == "fq_codel" || strings.HasPrefix(v, "cake ") && number(v[5:]) > 0
 	case "packets":
 		return n > 0 && n <= 128
@@ -135,7 +151,8 @@ func (u Intent) Validate() error {
 	}
 	for k, v := range u.Set {
 		s, ok := Lookup(k)
-		if !ok || !s.Valid(v) || s.Explicit && u.Module != s.Module || u.Module != "" && u.Module != s.Module || slices.Contains(u.Exclude, k) || slices.Contains(u.Exclude, s.Module) {
+		auto := k == "qdisc" && v == "fq-auto" && u.Module == "queue"
+		if !ok || !auto && !s.Valid(v) || s.Explicit && u.Module != s.Module || u.Module != "" && u.Module != s.Module || slices.Contains(u.Exclude, k) || slices.Contains(u.Exclude, s.Module) {
 			return fmt.Errorf("invalid or conflicting override %q", k)
 		}
 	}

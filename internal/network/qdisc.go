@@ -1,9 +1,12 @@
 package network
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -12,10 +15,14 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
 
+const unlimitedRate = (1<<32 - 1) * 8 // tc exposes ~0U bytes/s as unlimited.
+
 type QueueImage struct {
 	Device                    string
 	Index                     int
 	Identity                  string
+	MTU                       uint64 `json:",omitempty"`
+	Tunnel                    bool   `json:",omitempty"`
 	Kind                      string
 	Handle                    string
 	Options                   map[string]uint64
@@ -23,8 +30,18 @@ type QueueImage struct {
 	Classes, Filters, Ingress json.RawMessage
 }
 
+func (q QueueImage) Value() string {
+	if q.Kind == "fq" && q.Options["maxrate"] > 0 {
+		return fmt.Sprintf("fq maxrate %d", q.Options["maxrate"])
+	}
+	if q.Kind == "cake" {
+		return fmt.Sprintf("cake %d", q.Options["bandwidth"])
+	}
+	return q.Kind
+}
+
 func (q QueueImage) SameDevice(o QueueImage) bool {
-	return q.Index == o.Index && q.Device == o.Device && q.Identity == o.Identity
+	return q.Index == o.Index && q.Device == o.Device && q.Identity == o.Identity && q.Tunnel == o.Tunnel && q.MTU == o.MTU
 }
 
 func (q QueueImage) Equal(o QueueImage) bool {
@@ -45,6 +62,21 @@ func Rebuild(q QueueImage) ([][]string, error) {
 			}
 		}
 	}
+	if q.Tunnel {
+		if q.Handle == "0:" && q.Kind == "fq_codel" {
+			if quantum := q.Options["quantum"]; quantum != q.MTU || q.MTU == 0 {
+				return nil, fmt.Errorf("%s: cannot restore default fq_codel quantum %d with current MTU %d; retry only when quantum matches MTU", q.Device, quantum, q.MTU)
+			}
+			if !maps.Equal(q.Options, defaultCodel(q.MTU)) {
+				return nil, fmt.Errorf("unsupported default fq_codel options")
+			}
+			// Deleting the trial root restores the kernel default, including its zero handle.
+			return [][]string{{"qdisc", "del", "dev", q.Device, "root"}}, nil
+		}
+		if q.Kind != "fq" || q.Handle == "" || q.Handle == "0:" {
+			return nil, fmt.Errorf("unsupported tunnel root")
+		}
+	}
 	args := []string{"qdisc", "replace", "dev", q.Device, "root"}
 	if q.Handle != "" && q.Handle != "0:" {
 		if !strings.HasSuffix(q.Handle, ":") || strings.Trim(strings.TrimSuffix(q.Handle, ":"), "0123456789abcdef") != "" {
@@ -54,6 +86,9 @@ func Rebuild(q QueueImage) ([][]string, error) {
 	}
 	args = append(args, q.Kind)
 	allowed := map[string][]string{"fq": {"limit", "flow_limit", "quantum", "initial_quantum"}, "fq_codel": {"limit", "flows", "quantum", "target", "interval", "memory_limit", "ecn"}, "cake": {"bandwidth"}}
+	if q.Tunnel && q.Kind == "fq" {
+		allowed["fq"] = append(allowed["fq"], "maxrate")
+	}
 	keys, ok := allowed[q.Kind]
 	if !ok || q.Kind == "cake" && q.Options["bandwidth"] == 0 {
 		return nil, fmt.Errorf("unsupported queue")
@@ -72,24 +107,41 @@ func Rebuild(q QueueImage) ([][]string, error) {
 			args = append(args, []string{"noecn", "ecn"}[n])
 			continue
 		}
-		if n == 0 || k == "ecn" {
+		if n == 0 || k == "ecn" || k == "maxrate" && (n%8 != 0 || n >= unlimitedRate) {
 			return nil, fmt.Errorf("invalid option %s", k)
 		}
-		unit := map[string]string{"target": "us", "interval": "us", "bandwidth": "bit"}[k]
+		unit := map[string]string{"target": "us", "interval": "us", "bandwidth": "bit", "maxrate": "bit"}[k]
 		args = append(args, k, strconv.FormatUint(n, 10)+unit)
+	}
+	if q.Tunnel && q.Kind == "fq" && q.Options["maxrate"] == 0 {
+		// fq retains the previous limit when maxrate is omitted.
+		args = append(args, "maxrate", strconv.FormatUint(unlimitedRate, 10)+"bit")
 	}
 	return [][]string{args}, nil
 }
 
 func ReadQueue(ctx context.Context, run system.Command, dev string) (QueueImage, error) {
+	return ReadQueueAt(ctx, run, dev, "/")
+}
+
+func ReadQueueAt(ctx context.Context, run system.Command, dev, root string) (QueueImage, error) {
 	var q QueueImage
-	raw, e := run(ctx, "ip", "-j", "link", "show", "dev", dev)
+	if dev == "" || dev == "." || dev == ".." || strings.Contains(dev, "/") {
+		return q, fmt.Errorf("invalid device")
+	}
+	raw, e := run(ctx, "ip", "-j", "-d", "link", "show", "dev", dev)
 	if e != nil {
 		return q, e
 	}
 	var links []struct {
 		Ifindex         int
 		Ifname, Address string
+		MTU             uint64
+		LinkType        string `json:"link_type"`
+		Info            struct {
+			Kind string          `json:"info_kind"`
+			Data json.RawMessage `json:"info_data"`
+		} `json:"linkinfo"`
 	}
 	if json.Unmarshal(raw, &links) != nil || len(links) != 1 || links[0].Ifname != dev {
 		return q, fmt.Errorf("unknown device")
@@ -97,6 +149,19 @@ func ReadQueue(ctx context.Context, run system.Command, dev string) (QueueImage,
 	q.Device = dev
 	q.Index = links[0].Ifindex
 	q.Identity = links[0].Address
+	link := links[0]
+	if link.Info.Kind == "tun" {
+		var data struct{ Type string }
+		if json.Unmarshal(link.Info.Data, &data) != nil || data.Type != "tun" || link.LinkType != "none" || link.MTU == 0 || link.MTU > 65535 {
+			return q, fmt.Errorf("unsupported tunnel")
+		}
+		q.Tunnel = true
+		q.MTU = link.MTU
+		q.Identity, e = tunnelIdentity(root, dev, q.Index)
+		if e != nil {
+			return q, e
+		}
+	}
 	for _, probe := range []struct {
 		kind, scope string
 		out         *json.RawMessage
@@ -127,6 +192,15 @@ func ReadQueue(ctx context.Context, run system.Command, dev string) (QueueImage,
 	q.Handle = rows[0].Handle
 	q.Options = map[string]uint64{}
 	for k, b := range rows[0].Options {
+		if q.Tunnel && q.Kind == "fq" {
+			if want, ok := fqDefaults[k]; ok {
+				var compact bytes.Buffer
+				if json.Compact(&compact, b) != nil || compact.String() != want {
+					return q, fmt.Errorf("unsupported fq option %s", k)
+				}
+				continue
+			}
+		}
 		var n uint64
 		if k == "ecn" && string(b) == "true" {
 			n = 1
@@ -135,7 +209,10 @@ func ReadQueue(ctx context.Context, run system.Command, dev string) (QueueImage,
 		} else if string(b) == "null" || json.Unmarshal(b, &n) != nil {
 			return q, fmt.Errorf("unknown tc option %s", k)
 		}
-		if k == "bandwidth" {
+		if k == "maxrate" && n == unlimitedRate/8 && q.Kind == "fq" && q.Tunnel {
+			continue
+		}
+		if k == "bandwidth" || k == "maxrate" {
 			if n > ^uint64(0)/8 {
 				return q, fmt.Errorf("invalid rate")
 			}
@@ -144,20 +221,75 @@ func ReadQueue(ctx context.Context, run system.Command, dev string) (QueueImage,
 		q.Options[k] = n
 	}
 	_, e = Rebuild(q)
+	if e == nil && q.Tunnel && q.Handle == "0:" {
+		e = checkDefaultCodel(root)
+	}
 	return q, e
 }
 
+func checkDefaultCodel(root string) error {
+	kind, err := system.Read(filepath.Join(root, "proc/sys/net/core/default_qdisc"))
+	if err != nil {
+		return fmt.Errorf("cannot verify default_qdisc: %w", err)
+	}
+	if kind != "fq_codel" {
+		return fmt.Errorf("cannot restore fq_codel with default_qdisc %q", kind)
+	}
+	return nil
+}
+
 func SetQueue(ctx context.Context, run system.Command, q QueueImage) error {
+	return SetQueueIfAt(ctx, run, q, nil, "/")
+}
+
+func SetQueueIfAt(ctx context.Context, run system.Command, q QueueImage, before *QueueImage, root string) error {
+	return NetlinkSend(sendQueue).SetQueueIfAt(ctx, run, q, before, root)
+}
+
+func (send NetlinkSend) SetQueueIfAt(ctx context.Context, run system.Command, q QueueImage, before *QueueImage, root string) error {
+	return send.SetQueueCheckedAt(ctx, run, q, before, root, nil)
+}
+
+// SetQueueCheckedAt runs the trial guard after the last potentially slow tc
+// probes, then rechecks the link identity before sending by interface index.
+func (send NetlinkSend) SetQueueCheckedAt(ctx context.Context, run system.Command, q QueueImage, before *QueueImage, root string, check func() error) error {
 	args, e := Rebuild(q)
 	if e != nil {
 		return e
 	}
-	current, e := ReadQueue(ctx, run, q.Device)
+	current, e := ReadQueueAt(ctx, run, q.Device, root)
 	if e != nil {
 		return e
 	}
-	if !q.SameDevice(current) {
+	if !q.SameDevice(current) || before != nil && !current.Equal(*before) {
 		return fmt.Errorf("device changed")
+	}
+	if current.Tunnel {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		identity, err := tunnelIdentity(root, current.Device, current.Index)
+		if err != nil {
+			return err
+		}
+		if current.Identity != identity {
+			return fmt.Errorf("tunnel changed")
+		}
+		if q.Handle == "0:" {
+			if err := checkDefaultCodel(root); err != nil {
+				return err
+			}
+		}
+		msg, err := queueRequest(q)
+		if err != nil {
+			return err
+		}
+		if send == nil {
+			send = sendQueue
+		}
+		return send(ctx, msg)
 	}
 	_, e = run(ctx, "tc", args[0]...)
 	return e

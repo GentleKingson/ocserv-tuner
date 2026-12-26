@@ -13,3 +13,15 @@ func TestTCPRetrans(t *testing.T) {
 		}
 	}
 }
+
+func TestResourcesCounters(t *testing.T) {
+	for _, test := range []struct{ section, key string }{{"Udp:", "RcvbufErrors"}, {"TcpExt:", "TCPTimeouts"}} {
+		raw := test.section + " Other " + test.key + "\n" + test.section + " 1 7"
+		if n, ok := procCounter(raw, test.section, test.key); !ok || n != 7 {
+			t.Fatal(n, ok)
+		}
+		if _, ok := procCounter(raw+" 9", test.section, test.key); ok {
+			t.Fatal("mismatched columns")
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 )
 
 type Entry struct {
+	fqTrial        *tuning.Intent // live evidence only, never required for recovery
 	Remove         bool
 	Queue, Desired *network.QueueImage
 	Path           string
