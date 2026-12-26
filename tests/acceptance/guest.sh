@@ -41,9 +41,18 @@ case $1 in
         tool=./ocserv-tuner
         "$tool" install --source apt --yes --json
         test "$(systemctl is-active ocserv)" = inactive
-        # Expose diagnostics only in this disposable guest with synthetic data.
+        # Distribution packages may ship a template without a server identity.
+        # Require a valid source before measuring preservation across migration.
         if ! ocserv --test-config --config "$conf"; then
-            echo "Distribution configuration already invalid before migration" >&2
+            install -m 600 test.key /etc/ocserv/vpn.key
+            install -m 644 test.crt /etc/ocserv/vpn.crt
+            install -m 600 passwd /etc/ocserv/
+            "$tool" install --resume --yes --json --domain 192.0.2.1 \
+                --cert /etc/ocserv/vpn.crt --key /etc/ocserv/vpn.key --ca /etc/ocserv/vpn.crt \
+                --pool 10.77.0.0/24 --dns 198.51.100.2 --routes 198.51.100.0/24 \
+                --auth plain | grep -F CONFIG_VALID
+            ocserv --test-config --config "$conf"
+            test "$(systemctl is-active ocserv)" = inactive
         fi
         echo '# retained by migration' >>"$conf"
         sha256sum "$conf" >original
