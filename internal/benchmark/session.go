@@ -169,6 +169,12 @@ func (s *Session) serve() {
 						return
 					}
 				}
+				if cutoff, ok := s.ctx.Deadline(); ok && cutoff.Before(s.budget.until) {
+					reply.Remaining = time.Until(cutoff)
+					if reply.Remaining <= 0 {
+						return
+					}
+				}
 				if writeFrame(c, reply) != nil {
 					return
 				}
@@ -270,7 +276,11 @@ func PairOn(ctx context.Context, addr string, raw []byte, device string) (*Sessi
 		conn.Close()
 		return nil, errors.New("pairing rejected")
 	}
-	child, cancel := context.WithTimeout(ctx, f.Profile.Duration)
+	duration := f.Profile.Duration
+	if f.Remaining > 0 {
+		duration = min(duration, f.Remaining)
+	}
+	child, cancel := context.WithTimeout(ctx, duration)
 	deadline, _ := child.Deadline()
 	conn.SetDeadline(deadline)
 	s := &Session{ctx: child, cancel: cancel, device: device, address: addr, control: conn, config: cfg, key: f.Token, cred: credential{ID: f.ID}, Profile: f.Profile, budget: NewBudget(f.Profile.Bytes), closed: make(chan struct{})}

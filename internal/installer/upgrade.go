@@ -30,14 +30,15 @@ func compatible(config []byte, target string) error {
 func (r Record) matches(v Inventory) bool {
 	return r.Version != "" && r.Version == v.Installed && r.Channel != "" && r.Channel == v.Channel && r.File != "" && r.SHA256 != ""
 }
-func precheck(ctx context.Context, r Request, run system.Command) error {
+func precheck(ctx context.Context, p PackagePlan, run system.Command) error {
+	r := p.Request
 	if !r.Downgrade {
 		if _, e := run(ctx, "ocserv", "--test-config", "--config", Config); e != nil {
 			return fmt.Errorf("CONFIG_PENDING: finish configuration before migration (install --resume for a saved draft): %w", e)
 		}
 	}
 	if r.File != "" {
-		return recoveryCheck(ctx, Record{Version: r.Artifact.Version, File: r.File, SHA256: r.Artifact.SHA256}, Config)
+		return checkTarget(ctx, p, Config)
 	}
 	return nil
 }
@@ -54,7 +55,7 @@ func PlanUpgrade(ctx context.Context, r Request, inv Inventory) (UpgradePlan, er
 		return p, e
 	}
 	if !r.DownloadOnly && !r.Downgrade {
-		if e = precheck(ctx, Request{}, system.Exec); e != nil {
+		if e = precheck(ctx, PackagePlan{}, system.Exec); e != nil {
 			return p, e
 		}
 	}
@@ -80,8 +81,8 @@ func Previous(ctx context.Context, v Inventory) (UpgradePlan, error) {
 	if e != nil {
 		return p, e
 	}
-	var inv Inventory
-	if json.Unmarshal(raw, &inv) != nil || json.Unmarshal(b, &rec) != nil || !rec.matches(inv) {
+	var inv previousInstall
+	if json.Unmarshal(raw, &inv) != nil || json.Unmarshal(b, &rec) != nil || !inv.canRestore(rec, v.Installed) {
 		return p, fmt.Errorf("only configuration recovery available, inspect previous.conf")
 	}
 	if _, e = system.Exec(ctx, "dpkg", "--compare-versions", rec.Version, "lt", v.Installed); e != nil {
@@ -130,7 +131,44 @@ func restartPending(v Inventory, same bool) bool {
 }
 
 func recoveryCheck(ctx context.Context, rec Record, config string) error {
-	if e := Verify(ctx, Artifact{Version: rec.Version, SHA256: rec.SHA256}, rec.File); e != nil {
+	return checkTarget(ctx, PackagePlan{Request: Request{Artifact: Artifact{Version: rec.Version, SHA256: rec.SHA256}, File: rec.File, Offline: true}}, config)
+}
+
+// A migrated binary may depend on libraries absent from the distribution
+// package. Extract the simulated dependencies without running maintainer scripts.
+func stageDependencies(ctx context.Context, p PackagePlan, temp string, download func(context.Context, Request, string) error, run system.Command) error {
+	if len(p.Changes) <= 1 {
+		return nil
+	}
+	r := p.Request
+	if r.Offline {
+		return fmt.Errorf("offline dependencies must be installed first")
+	}
+	dir := filepath.Join(temp, "archives")
+	if e := os.MkdirAll(filepath.Join(dir, "partial"), 0700); e != nil {
+		return e
+	}
+	r.DownloadOnly = true
+	if e := download(ctx, r, dir); e != nil {
+		return e
+	}
+	files, e := os.ReadDir(dir)
+	if e != nil {
+		return e
+	}
+	for _, f := range files {
+		if !strings.HasSuffix(f.Name(), ".deb") || strings.HasPrefix(f.Name(), "ocserv_") {
+			continue
+		}
+		if _, e = run(ctx, "dpkg-deb", "-x", filepath.Join(dir, f.Name()), temp); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func checkTarget(ctx context.Context, p PackagePlan, config string) error {
+	r := p.Request
+	if e := Verify(ctx, r.Artifact, r.File); e != nil {
 		return e
 	}
 	temp, e := os.MkdirTemp(Root, "check-")
@@ -138,11 +176,15 @@ func recoveryCheck(ctx context.Context, rec Record, config string) error {
 		return e
 	}
 	defer os.RemoveAll(temp)
-	if _, e = system.Exec(ctx, "dpkg-deb", "-x", rec.File, temp); e != nil {
+	if e = stageDependencies(ctx, p, temp, downloadArchives, system.Exec); e != nil {
+		return e
+	}
+	if _, e = system.Exec(ctx, "dpkg-deb", "-x", r.File, temp); e != nil {
 		return e
 	}
 	exe := filepath.Join(temp, "usr/sbin/ocserv")
-	if _, e = system.Exec(ctx, exe, "--test-config", "--config", config); e != nil {
+	libs := temp + "/usr/lib/x86_64-linux-gnu:" + temp + "/lib/x86_64-linux-gnu"
+	if _, e = system.Exec(ctx, "env", "LD_LIBRARY_PATH="+libs, exe, "--test-config", "--config", config); e != nil {
 		return fmt.Errorf("target binary cannot validate retained config: %w", e)
 	}
 	return nil

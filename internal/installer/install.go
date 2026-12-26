@@ -74,7 +74,7 @@ func execute(ctx context.Context, p PackagePlan) (err error) {
 		if len(current.Affected) != 1 || current.Affected[0].Config != Config {
 			return fmt.Errorf("shared or custom instance requires manual maintenance")
 		}
-		if e = precheck(ctx, r, system.Exec); e != nil {
+		if e = precheck(ctx, p, system.Exec); e != nil {
 			return e
 		}
 		if current.Affected[0].Active {
@@ -84,7 +84,7 @@ func execute(ctx context.Context, p PackagePlan) (err error) {
 			}
 		}
 		if !r.Downgrade {
-			if e = backup(ctx, current); e != nil {
+			if e = backup(ctx, current, r.Artifact.Version); e != nil {
 				return e
 			}
 		}
@@ -176,7 +176,16 @@ func listeners(ctx context.Context, run system.Command) ([]string, error) {
 	slices.Sort(out)
 	return slices.Compact(out), nil
 }
-func backup(ctx context.Context, inv Inventory) error {
+
+type previousInstall struct {
+	Inventory
+	UpgradedTo string
+}
+
+func (p previousInstall) canRestore(rec Record, current string) bool {
+	return current != "" && current == p.UpgradedTo && rec.matches(p.Inventory)
+}
+func backup(ctx context.Context, inv Inventory, target string) error {
 	b, e := os.ReadFile(Config)
 	if e != nil {
 		return e
@@ -184,7 +193,7 @@ func backup(ctx context.Context, inv Inventory) error {
 	if e = save(Root+"/previous.conf", b); e != nil {
 		return e
 	}
-	if e = writeJSON(Root+"/previous.json", inv); e != nil {
+	if e = writeJSON(Root+"/previous.json", previousInstall{inv, target}); e != nil {
 		return e
 	}
 	rec, e := os.ReadFile(Root + "/source.json")

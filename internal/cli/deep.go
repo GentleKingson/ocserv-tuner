@@ -10,6 +10,14 @@ import (
 	"time"
 )
 
+func dfSize(mtu uint64, v6 bool) int {
+	header := 28
+	if v6 {
+		header = 48
+	}
+	return max(0, int(min(mtu, 1500))-header)
+}
+
 // Observe the authorized endpoint before evaluation so normal filters and
 // severity thresholds also apply to live probes.
 func (o benchOptions) observe(ctx context.Context) (system.Path, error) {
@@ -61,12 +69,13 @@ func (o benchOptions) observe(ctx context.Context) (system.Path, error) {
 	if p.Name != "full" {
 		return path, nil
 	}
-	if runtime.GOOS != "linux" || p.Bytes < 2*(56+2*1472) || p.Rate > 0 {
+	size := dfSize(metrics["mtu"].Value, ap.Addr().Is6())
+	if runtime.GOOS != "linux" || size <= 56 || p.Bytes < uint64(2*(56+2*size)) || p.Rate > 0 {
 		metrics["large_failures"] = system.Missing[uint64]("df", nil)
 		return path, nil
 	}
 	var missed uint64
-	for _, size := range []int{56, 1472, 1472} {
+	for _, size := range []int{56, size, size} {
 		r := sample.Round
 		r.Target = ap.Addr().String()
 		r.Device = path.Device

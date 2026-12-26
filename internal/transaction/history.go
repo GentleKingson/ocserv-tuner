@@ -105,9 +105,15 @@ func persistentMatch(img FileImage, op tuning.Operation, strict bool) (bool, err
 	if now.Path != img.Path {
 		return false, ErrDrift
 	}
-	before, oldErr := ocserv.Value(img.Data, "", op.Key)
-	current, curErr := ocserv.Value(now.Data, "", op.Key)
-	if (oldErr == nil) == (curErr == nil) && before == current {
+	before, had, e := ocserv.OptionalValue(img.Data, "", op.Key)
+	if e != nil {
+		return false, errors.Join(ErrIntegrity, e)
+	}
+	current, has, e := ocserv.OptionalValue(now.Data, "", op.Key)
+	if e != nil {
+		return false, errors.Join(ErrDrift, e)
+	}
+	if had == has && before == current {
 		return true, nil
 	}
 	if strict && current != op.Target {

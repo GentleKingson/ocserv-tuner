@@ -26,6 +26,11 @@ func TestReviewRedact(t *testing.T) {
 		t.Fatal("unredacted target")
 	}
 }
+func TestDFBudget(t *testing.T) {
+	if dfSize(1400, false) != 1372 || dfSize(1400, true) != 1352 || dfSize(1500, true) != 1452 || dfSize(0, true) != 0 {
+		t.Fatal("payload exceeds link MTU")
+	}
+}
 func TestReviewRate(t *testing.T) {
 	d := t.TempDir()
 	log := filepath.Join(d, "args")

@@ -134,4 +134,10 @@ func TestReviewPersistent(t *testing.T) {
 	if same, e := persistentMatch(img, op, true); same || e != nil {
 		t.Fatal(same, e)
 	}
+	img.Data = nil
+	img.Exists = false
+	fixtureFile(t, path, op.Key+" = 16777216\n"+op.Key+" = 8388608\n")
+	if same, e := persistentMatch(img, op, false); same || !errors.Is(e, ErrDrift) {
+		t.Fatal(same, e)
+	}
 }

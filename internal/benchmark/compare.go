@@ -111,7 +111,22 @@ func Summarize(samples []Sample) Summary {
 	s.Spread = median(rates)
 	return s
 }
+
+// Rebuild derived statistics when comparing saved reports, including reports
+// written before per-direction aggregates were recorded.
+func measured(s Summary) Summary {
+	if len(s.Samples) == 0 {
+		return s
+	}
+	m := Summarize(s.Samples)
+	m.Complete = m.Complete && s.Complete
+	m.Engine, m.Load, m.Server, m.ExpectedDTLS = s.Engine, s.Load, s.Server, s.ExpectedDTLS
+	return m
+}
 func Compare(a, b Summary, mode string) Comparison {
+	a, b = measured(a), measured(b)
+	balanced := mode == "balanced" || mode == "auto"
+	loadedComparable, tailComparable := true, true
 	c := Comparison{Before: a, After: b, Mode: mode, Verdict: "Inconclusive", Reason: "missing or incompatible samples"}
 	if a.Path == "B" && (a.Outer != "TLS" && a.Outer != "DTLS" || b.Outer != "TLS" && b.Outer != "DTLS") {
 		return c
@@ -128,7 +143,13 @@ func Compare(a, b Summary, mode string) Comparison {
 		if b.ExpectedDTLS && r.Outer == "TLS" && y.Round.Outer == "DTLS" {
 			r.Outer = y.Round.Outer
 		}
-		if (x.Loaded.Count >= 20 && x.RTT.Count >= 20) != (y.Loaded.Count >= 20 && y.RTT.Count >= 20) || (x.RTT.Count >= 20) != (y.RTT.Count >= 20) || (x.Loss.Sent > 0) != (y.Loss.Sent > 0) || (x.Resume.Count > 0) != (y.Resume.Count > 0) {
+		if (x.Loaded.Count >= 20 && x.RTT.Count >= 20) != (y.Loaded.Count >= 20 && y.RTT.Count >= 20) {
+			loadedComparable = false
+		}
+		if (x.RTT.Count >= 20) != (y.RTT.Count >= 20) {
+			tailComparable = false
+		}
+		if (x.Loss.Sent > 0) != (y.Loss.Sent > 0) || (x.Resume.Count > 0) != (y.Resume.Count > 0) {
 			return c
 		}
 		if r != y.Round || x.Status != y.Status {
@@ -168,7 +189,9 @@ func Compare(a, b Summary, mode string) Comparison {
 			}
 		}
 	}
-	balanced := mode == "balanced" || mode == "auto"
+	if (balanced || mode == "latency") && (!loadedComparable || !tailComparable) {
+		return c
+	}
 	if len(a.Groups) != len(b.Groups) {
 		return c
 	}
@@ -185,13 +208,13 @@ func Compare(a, b Summary, mode string) Comparison {
 	if a.ResumeValid && b.ResumeValid {
 		check(a.ResumeMS-b.ResumeMS, max(5, .1*a.ResumeMS), mode == "stability")
 	}
-	if a.LoadedValid && b.LoadedValid {
+	if loadedComparable && a.LoadedValid && b.LoadedValid {
 		check(a.Loaded-b.Loaded, max(5, .1*a.Loaded), balanced || mode == "latency")
 	}
-	if a.P95 > 0 && b.P95 > 0 {
+	if tailComparable && a.P95 > 0 && b.P95 > 0 {
 		check(a.P95-b.P95, .1*a.P95, mode == "latency")
+		check(a.Jitter-b.Jitter, .15*a.Jitter, mode == "latency")
 	}
-	check(a.Jitter-b.Jitter, .15*a.Jitter, mode == "latency")
 	check(-c.LossPoints, .2, balanced || mode == "stability")
 	if a.Server.CPU != nil && b.Server.CPU != nil {
 		check(*a.Server.CPU-*b.Server.CPU, 5, false)

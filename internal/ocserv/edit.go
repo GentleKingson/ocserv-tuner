@@ -41,6 +41,16 @@ func fields(src string) map[field][]span {
 	}
 	return out
 }
+func OptionalValue(src []byte, scope, key string) (string, bool, error) {
+	vs := fields(string(src))[field{scope, key}]
+	switch len(vs) {
+	case 0:
+		return "", false, nil
+	case 1:
+		return vs[0].value, true, nil
+	}
+	return "", false, fmt.Errorf("ambiguous %s", key)
+}
 func Value(src []byte, scope, key string) (string, error) {
 	vs := fields(string(src))[field{scope, key}]
 	if len(vs) != 1 {

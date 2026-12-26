@@ -15,6 +15,10 @@ func TestPreviousIdentity(t *testing.T) {
 		t.Fatal("stale cache")
 	}
 	rec.Version = "B"
+	history := previousInstall{Inventory: inv, UpgradedTo: "C"}
+	if history.canRestore(rec, "D") || !history.canRestore(rec, "C") {
+		t.Fatal("restore across external upgrade")
+	}
 	if !rec.matches(inv) {
 		t.Fatal("matching cache rejected")
 	}
@@ -28,7 +32,7 @@ func TestUpgradeHealth(t *testing.T) {
 		t.Fatal("stopped service")
 	}
 	failure := errors.New("invalid config")
-	if e := precheck(t.Context(), Request{}, func(context.Context, string, ...string) ([]byte, error) { return nil, failure }); !errors.Is(e, failure) {
+	if e := precheck(t.Context(), PackagePlan{}, func(context.Context, string, ...string) ([]byte, error) { return nil, failure }); !errors.Is(e, failure) {
 		t.Fatal(e)
 	}
 }
@@ -71,5 +75,25 @@ func TestSeparateCA(t *testing.T) {
 	d.ServerCA = ""
 	if d.serverRoots() != "" {
 		t.Fatal("use system roots")
+	}
+}
+func TestStageDependencies(t *testing.T) {
+	p := PackagePlan{Request: Request{File: "/cache/target.deb"}, Changes: []string{"Inst libcjose0 (1 local)", "Inst ocserv (2 local)"}}
+	var calls int
+	e := stageDependencies(t.Context(), p, t.TempDir(), func(_ context.Context, r Request, dir string) error {
+		calls++
+		if !r.DownloadOnly || r.File != p.Request.File || dir == "" {
+			t.Fatal(r, dir)
+		}
+		return os.WriteFile(dir+"/libcjose0.deb", nil, 0600)
+	}, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls++
+		if name != "dpkg-deb" || args[0] != "-x" || !strings.HasSuffix(args[1], "libcjose0.deb") {
+			t.Fatal(name, args)
+		}
+		return nil, nil
+	})
+	if e != nil || calls != 2 {
+		t.Fatal(e, calls)
 	}
 }

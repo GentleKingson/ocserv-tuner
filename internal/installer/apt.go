@@ -86,9 +86,17 @@ func parsePlan(r Request, raw string) (PackagePlan, error) {
 	return p, nil
 }
 func apt(ctx context.Context, r Request, sim bool) (string, error) {
+	return runAPT(ctx, aptArgs(r, sim))
+}
+func downloadArchives(ctx context.Context, r Request, dir string) error {
+	args := append([]string{"-o", "Dir::Cache::archives=" + dir + "/"}, aptArgs(r, false)...)
+	_, e := runAPT(ctx, args)
+	return e
+}
+func runAPT(ctx context.Context, args []string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "apt-get", aptArgs(r, sim)...)
+	cmd := exec.CommandContext(ctx, "apt-get", args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l")
 	b, e := cmd.CombinedOutput()
 	if e != nil {

@@ -1,6 +1,7 @@
 package benchmark
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 	"time"
@@ -34,6 +35,22 @@ func TestReviewThroughput(t *testing.T) {
 	if c.Verdict != "Regressed" {
 		t.Fatal(c.Verdict, c.Before.BPS, c.After.BPS)
 	}
+	oldA, oldB := Summarize(a), Summarize(b)
+	oldA.Groups, oldB.Groups = nil, nil
+	if v := Compare(oldA, oldB, "throughput"); v.Verdict != "Regressed" {
+		t.Error("saved reports", v.Verdict)
+	}
+	for i := range a {
+		a[i].RTT.Count, b[i].RTT.Count = 100, 100
+		a[i].Loaded.Count, b[i].Loaded.Count = 12, 12
+		if b[i].BPS == 10e6 {
+			b[i].Loaded.Count = 100
+		}
+	}
+	if v := Compare(Summarize(a), Summarize(b), "throughput"); v.Verdict != "Regressed" {
+		t.Error("unequal loaded counts", v.Verdict)
+	}
+
 }
 
 func TestStabilityBudget(t *testing.T) {
@@ -67,5 +84,30 @@ func TestUDPArrival(t *testing.T) {
 	v, e := c.Measure(t.Context(), Round{Direction: "udp", Bytes: 57600, Flows: 1, Number: 1, Rate: p.Rate})
 	if e != nil || v.RTT.P50 > 25 {
 		t.Fatal(v.RTT, e)
+	}
+}
+func TestStabilityDeadline(t *testing.T) {
+	p, _ := Preset("stability")
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	s, e := Listen(ctx, netip.MustParseAddr("127.0.0.1"), p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	c, e := Pair(t.Context(), s.Addr(), s.Credential())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	if time.Until(c.budget.until) > 4*time.Second {
+		t.Fatal("ignores verification deadline")
+	}
+	result, e := c.Run(t.Context(), "lo", "DTLS", 1)
+	if e != nil || !result.ResumeValid || result.Duration != p.Duration {
+		t.Fatal(e, result)
+	}
+	if e = c.Finish(result); e != nil {
+		t.Fatal(e)
 	}
 }
