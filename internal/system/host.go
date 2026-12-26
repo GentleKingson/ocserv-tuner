@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -137,9 +138,22 @@ func Host(ctx context.Context, root string) (HostInfo, error) {
 				}
 			}
 		}
+		if group == filepath.Clean(path) {
+			raw, e := read(dir + "/cpu.stat")
+			for _, key := range []string{"throttled_usec", "nr_throttled"} {
+				h.Gauges[key] = number(dir, field(raw, key+" "), e)
+			}
+		}
 		raw, err := read(dir + "/cpu.max")
-		if group == "/" && errors.Is(err, os.ErrNotExist) {
-			break
+		if errors.Is(err, os.ErrNotExist) {
+			if group == "/" {
+				break
+			}
+			// A parent can enforce a quota without delegating CPU to its children.
+			controllers, e := read(dir + "/cgroup.controllers")
+			if e == nil && !slices.Contains(strings.Fields(controllers), "cpu") {
+				continue
+			}
 		}
 		parts := strings.Fields(raw)
 		if err != nil || len(parts) != 2 {
@@ -151,12 +165,6 @@ func Host(ctx context.Context, root string) (HostInfo, error) {
 				h.CPUQuota = Missing[float64](dir, fmt.Errorf("invalid CPU quota"))
 			} else if h.CPUQuota.Status == "valid" {
 				h.CPUQuota.Value = min(h.CPUQuota.Value, float64(quota)/float64(period))
-			}
-		}
-		if group == filepath.Clean(path) {
-			raw, e := read(dir + "/cpu.stat")
-			for _, key := range []string{"throttled_usec", "nr_throttled"} {
-				h.Gauges[key] = number(dir, field(raw, key+" "), e)
 			}
 		}
 		if group == "/" {

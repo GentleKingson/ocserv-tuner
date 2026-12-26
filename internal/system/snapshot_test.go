@@ -37,6 +37,20 @@ func TestAncestorLimit(t *testing.T) {
 			t.Fatal(h, err)
 		}
 	}
+	child := "sys/fs/cgroup/parent/child/"
+	if err := os.Remove(filepath.Join(root, child, "cpu.max")); err != nil {
+		t.Fatal(err)
+	}
+	put(child+"cpu.stat", "nr_throttled 7\n")
+	put(child+"cgroup.controllers", "memory pids\n")
+	h, err := Host(t.Context(), root)
+	if err != nil || h.CPUQuota.Status != "valid" || h.CPUQuota.Value != 1.5 || h.Gauges["nr_throttled"].Value != 7 {
+		t.Fatal(h.CPUQuota, h.Gauges["nr_throttled"], err)
+	}
+	put(child+"cgroup.controllers", "cpu memory pids\n")
+	if h, err := Host(t.Context(), root); err != nil || h.CPUQuota.Status != "unsupported" {
+		t.Fatal(h.CPUQuota, err)
+	}
 	if Missing[uint64]("file", os.ErrPermission).Status != "unavailable" {
 		t.Fatal("denied")
 	}
