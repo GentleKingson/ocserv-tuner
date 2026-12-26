@@ -267,6 +267,9 @@ func comparePairs(c Comparison) Comparison {
 		if x.Client.CPU != nil && y.Client.CPU != nil {
 			add("cpu", "", *x.Client.CPU-*y.Client.CPU, 5)
 		}
+		if x.Server.CPU != nil && y.Server.CPU != nil {
+			add("server_cpu", "", *x.Server.CPU-*y.Server.CPU, 5)
+		}
 		strict := balanced || mode == "latency"
 		if x.RTT.Count >= 20 && y.RTT.Count < 20 || x.hasLoad() && !y.hasLoad() ||
 			strict && (x.RTT.Count < 20 && y.RTT.Count >= 20 || !x.hasLoad() && y.hasLoad()) {
@@ -377,13 +380,13 @@ func compareAggregates(c Comparison) Comparison {
 	if a.CPU > 0 && b.CPU > 0 {
 		check(a.CPU-b.CPU, 5, false)
 	}
+	if a.Server.CPU != nil && b.Server.CPU != nil {
+		check(*a.Server.CPU-*b.Server.CPU, 5, false)
+	}
 	return c.verdict(good, bad, cost)
 }
 
 func (c Comparison) verdict(good, bad, cost bool) Comparison {
-	if x, y := c.Before.Server.CPU, c.After.Server.CPU; x != nil && y != nil && *y-*x >= 5 {
-		cost = true
-	}
 	c.Reason = ""
 	switch {
 	case good && cost:

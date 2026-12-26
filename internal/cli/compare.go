@@ -53,7 +53,7 @@ func pairedTrial(ctx context.Context, s *transaction.Store, profile benchmark.Pr
 		result = benchmark.Comparison{ID: string(transaction.NewID("bench")), Before: before, Mode: string(p.Mode), Verdict: "Skipped"}
 		for _, d := range p.Decisions {
 			if d.Key == "qdisc" {
-				result.Reason = sharedSkipReason(d.Reason)
+				result.Reason = d.Reason
 			}
 		}
 		return result, nil

@@ -25,6 +25,36 @@ func fixtureFile(t *testing.T, p, v string) {
 	}
 }
 
+func sysctlScope(t *testing.T, root, manager string) tuning.ScopeKey {
+	t.Helper()
+	for pid, ns := range map[string]string{"self": "net:[8]", "1": manager} {
+		dir := filepath.Join(root, "proc", pid, "ns")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ns, filepath.Join(dir, "net")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return tuning.ScopeKey{Namespace: "net:[8]"}
+}
+
+func TestSysctlRecoveryNamespace(t *testing.T) {
+	a := Adapter{Root: t.TempDir()}
+	op := tuning.Operation{Kind: "sysctl", Key: "net.ipv4.tcp_slow_start_after_idle", Before: "1", Target: "0", Scope: sysctlScope(t, a.Root, "net:[7]")}
+	fixtureFile(t, a.kernel(op.Key), "0")
+	if _, err := a.Prepare(t.Context(), op, false); !errors.Is(err, ErrAuthorization) {
+		t.Fatal("timer cannot reach trial namespace", err)
+	}
+	op.Scope.Namespace = "net:[7]"
+	if err := a.Execute(t.Context(), Entry{Operation: op}, Undo); !errors.Is(err, ErrDrift) {
+		t.Fatal("wrong namespace accepted", err)
+	}
+	if v, err := readValue(a.kernel(op.Key)); err != nil || v != "0" {
+		t.Fatal(v, err)
+	}
+}
+
 func TestSeparateRuntime(t *testing.T) {
 	root := t.TempDir()
 	kernel := filepath.Join(root, "proc/sys/net/core/rmem_max")
@@ -33,6 +63,7 @@ func TestSeparateRuntime(t *testing.T) {
 	fixtureFile(t, kernel, "4194304")
 	fixtureFile(t, conf, old)
 	op := tuning.Operation{Kind: "sysctl", Key: "net.core.rmem_max", Before: "4194304", Target: "16777216"}
+	op.Scope = sysctlScope(t, root, "net:[8]")
 	a := Adapter{Root: root}
 	ctx := t.Context()
 	trial, e := a.Prepare(ctx, op, false)
@@ -111,6 +142,7 @@ func TestHistoricalDefinition(t *testing.T) {
 	fixtureFile(t, filepath.Join(root, "proc/sys/net/core/rmem_max"), "4194304")
 	s := testStore(t)
 	op := tuning.Operation{Kind: "sysctl", Key: "net.core.rmem_max", Before: "4194304", Target: "16777216"}
+	op.Scope = sysctlScope(t, root, "net:[8]")
 	a := Adapter{Root: root}
 	if e := s.SaveSnapshot(Snapshot{ID: "snap-old", Operations: []tuning.Operation{op}, Images: map[string]FileImage{op.Identity(): {Exists: true, Data: []byte("# managed by ocserv-tuner\nnet.core.rmem_max = 8388608\n")}}}); e != nil {
 		t.Fatal(e)
@@ -160,6 +192,7 @@ func TestTrialPersistentDrift(t *testing.T) {
 	fixtureFile(t, path, "# managed by ocserv-tuner\nnet.core.rmem_max = 8388608\n")
 	fixtureFile(t, filepath.Join(root, "proc/sys/net/core/rmem_max"), "4194304")
 	op := tuning.Operation{Kind: "sysctl", Key: "net.core.rmem_max", Before: "4194304", Target: "16777216"}
+	op.Scope = sysctlScope(t, root, "net:[8]")
 	a := Adapter{Root: root}
 	en, e := a.Prepare(t.Context(), op, false)
 	if e != nil {
@@ -199,6 +232,7 @@ func TestDiskTransactionRestore(t *testing.T) {
 	s.Runtime.Execute = a.Execute
 	p := trialPlan()
 	op := tuning.Operation{Kind: "sysctl", Key: "net.core.rmem_max", Before: "4194304", Target: "16777216", Activation: "runtime", Risk: "high"}
+	op.Scope = sysctlScope(t, root, "net:[8]")
 	p.Operations = []tuning.Operation{op}
 	p.Digest = p.Hash()
 	opts := Options{Authorized: true, AlternateAccess: true}
@@ -282,12 +316,17 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 		}
 		switch order.Uint16(msg[4:]) {
 		case 37:
-			if len(msg) != 36 || order.Uint16(msg[6:]) != 5 {
+			if len(msg) != 44 || order.Uint16(msg[6:]) != 5 || order.Uint32(msg[24:]) != 0x7f010000 ||
+				order.Uint16(msg[36:]) != 7 || order.Uint16(msg[38:]) != 1 || string(msg[40:43]) != "fq\x00" {
 				t.Fatal("invalid delete", msg)
 			}
 			queue = strings.Replace(codel, "1334", fmt.Sprint(mtu), 1)
 		case 36:
-			if len(msg) != 88 || order.Uint16(msg[6:]) != 0x505 || string(msg[40:43]) != "fq\x00" || order.Uint16(msg[44:]) != 44 || order.Uint16(msg[46:]) != 2 {
+			flags := uint16(5) // change only
+			if order.Uint32(msg[24:]) == 0x7f010000 {
+				flags = 0x605 // exclusive creation over the implicit root
+			}
+			if len(msg) != 88 || order.Uint16(msg[6:]) != flags || string(msg[40:43]) != "fq\x00" || order.Uint16(msg[44:]) != 44 || order.Uint16(msg[46:]) != 2 {
 				t.Fatal("invalid fq", msg)
 			}
 			for pos, want := range []uint32{10000, 100, 2668, 13340} {

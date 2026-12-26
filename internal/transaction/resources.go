@@ -37,6 +37,30 @@ func readValue(path string) (string, error) {
 	return strings.Join(strings.Fields(v), " "), e
 }
 
+func (a Adapter) checkSysctlNamespace(op tuning.Operation, recovery bool) error {
+	if !strings.HasPrefix(op.Key, "net.") {
+		return nil
+	}
+	ns, err := os.Readlink(filepath.Join(a.Root, "proc/self/ns/net"))
+	if err != nil {
+		return err
+	}
+	// After reboot only the new system namespace can restore boot settings.
+	if !(recovery && a.Boot) && ns != op.Scope.Namespace {
+		return ErrDrift
+	}
+	if !recovery || a.Boot {
+		manager, err := os.Readlink(filepath.Join(a.Root, "proc/1/ns/net"))
+		if err != nil {
+			return err
+		}
+		if ns != manager {
+			return fmt.Errorf("%w: sysctl requires the recovery service network namespace", ErrAuthorization)
+		}
+	}
+	return nil
+}
+
 func (a Adapter) Prepare(ctx context.Context, op tuning.Operation, persistent bool) (Entry, error) {
 	en := Entry{Operation: op, Persistent: persistent}
 	sp, ok := tuning.Lookup(op.Key)
@@ -47,7 +71,7 @@ func (a Adapter) Prepare(ctx context.Context, op tuning.Operation, persistent bo
 		if op.Scope.Host == "" || op.Scope.Host != boot() {
 			return en, ErrDrift
 		}
-		if op.Scope.Namespace != "" {
+		if op.Kind != "sysctl" && op.Scope.Namespace != "" {
 			ns, e := os.Readlink("/proc/self/ns/net")
 			if e != nil || ns != op.Scope.Namespace {
 				return en, ErrDrift
@@ -59,6 +83,9 @@ func (a Adapter) Prepare(ctx context.Context, op tuning.Operation, persistent bo
 	case "qdisc":
 		return a.queue(ctx, op, persistent)
 	case "sysctl":
+		if err := a.checkSysctlNamespace(op, false); err != nil {
+			return en, err
+		}
 		d, e := network.ResolveSysctl(a.Root, op.Key)
 		if e != nil {
 			return en, e
@@ -258,6 +285,11 @@ func restoreFile(en Entry) error {
 
 func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 	op := en.Operation
+	if op.Kind == "sysctl" {
+		if err := a.checkSysctlNamespace(op, phase == Undo); err != nil {
+			return err
+		}
+	}
 	if op.Kind == "qdisc" && !en.Persistent {
 		err := a.executeQueue(ctx, en, phase)
 		if err != nil && phase == Undo && en.Queue != nil && en.Queue.Tunnel && a.tunnelGone(ctx, en) {

@@ -45,23 +45,16 @@ func (s *Store) recover(ctx context.Context, id ID, g uint64) error {
 	if s.Runtime == nil {
 		return ErrAuthorization
 	}
-	r, e := s.Status(id)
-	if e != nil {
-		return e
-	}
-	if r.State == Committed || r.State == RolledBack {
-		return nil
-	}
-	if _, e = s.Transition(id, Event{To: RollingBack, Expected: g}, -1); e != nil {
-		return e
-	}
 	return s.exclusive(id, func() error {
 		current, e := s.Status(id)
 		if e != nil {
 			return e
 		}
-		if current.State != RollingBack {
-			return ErrBusy
+		if current.State == Committed || current.State == RolledBack {
+			return nil
+		}
+		if _, e = s.Transition(id, Event{To: RollingBack, Expected: g}, -1); e != nil {
+			return e
 		}
 		entries, e := s.Entries(id)
 		if errors.Is(e, os.ErrNotExist) && current.Generation == 0 {

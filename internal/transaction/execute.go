@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -291,12 +292,21 @@ func (s *Store) Confirm(ctx context.Context, id ID) error {
 		if e != nil {
 			return e
 		}
+		verified := 0
 		for _, en := range entries {
-			if en.Stage == "verified" && !en.Persistent {
-				if e = s.Runtime.Execute(ctx, en, Verify); e != nil {
-					return e
-				}
+			if en.Stage != "verified" {
+				continue
 			}
+			if en.Persistent || verified >= len(p.Operations) || !reflect.DeepEqual(en.Operation, p.Operations[verified]) {
+				return ErrIntegrity
+			}
+			if e = s.Runtime.Execute(ctx, en, Verify); e != nil {
+				return e
+			}
+			verified++
+		}
+		if verified != len(p.Operations) {
+			return ErrIntegrity
 		}
 		for _, op := range p.Operations {
 			if e = s.step(ctx, id, op, true, p.Intent); e != nil {

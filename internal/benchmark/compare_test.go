@@ -77,6 +77,34 @@ func TestPairedCosts(t *testing.T) {
 	}
 }
 
+func TestPairedServerCPU(t *testing.T) {
+	var before, after []Sample
+	for i := 1; i <= 3; i++ {
+		x := Sample{Status: "complete", Round: Round{Number: i, Direction: "download", Flows: 1, Bytes: 12500000}, Bytes: 12500000, Warmup: 1, Duration: time.Second, BPS: 100e6,
+			Server: Resources{CPU: new(20.0)}, Client: Resources{CPU: new(10.0)}}
+		before = append(before, x)
+		x.Duration, x.BPS = 800*time.Millisecond, 125e6
+		after = append(after, x)
+	}
+	for _, tc := range []struct {
+		cpu   [3]float64
+		total float64
+		want  string
+	}{
+		{[3]float64{20, 60, 20}, 26, "Improved"},
+		{[3]float64{35, 35, 35}, 24, "Trade-off"},
+	} {
+		for i := range after {
+			after[i].Server.CPU = &tc.cpu[i]
+		}
+		a, b := Summarize(before), Summarize(after)
+		a.Server.CPU, b.Server.CPU = new(20.0), &tc.total
+		if got := Compare(a, b, "throughput"); got.Verdict != tc.want {
+			t.Error(tc, got.Verdict)
+		}
+	}
+}
+
 func TestSustainedHighRTTLoad(t *testing.T) {
 	var before, after []Sample
 	for round := 1; round <= 3; round++ {

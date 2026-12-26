@@ -311,7 +311,7 @@ func (send NetlinkSend) SetQueueCheckedAt(ctx context.Context, run system.Comman
 				return err
 			}
 		}
-		msg, err := queueRequest(q)
+		msg, err := queueRequest(q, before)
 		if err != nil {
 			return err
 		}

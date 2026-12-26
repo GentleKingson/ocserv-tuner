@@ -98,4 +98,11 @@ func TestFQAutoSkipRedaction(t *testing.T) {
 	if strings.Contains(shared.Reason, "secret0") || !strings.Contains(shared.Reason, "quantum") || !strings.Contains(shared.Reason, "MTU") {
 		t.Fatal(shared.Reason)
 	}
+	for _, reason := range []string{"CPU quota unavailable", "memory headroom unavailable"} {
+		c.Reason = reason + ": /sys/fs/cgroup/private.service: permission denied"
+		shared := shareBenchmark(report.New("benchmark", c)).Data.(benchmark.Comparison)
+		if shared.Reason != reason {
+			t.Fatal(shared.Reason)
+		}
+	}
 }

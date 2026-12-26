@@ -58,6 +58,53 @@ func fakeRuntime(path string) *Runtime {
 		}}
 }
 
+func TestConfirmMissingVerification(t *testing.T) {
+	s := testStore(t)
+	path := filepath.Join(s.Root, "value")
+	fixtureFile(t, path, "90")
+	s.Runtime = fakeRuntime(path)
+	id, err := s.Apply(t.Context(), trialPlan(), Options{Authorized: true, AlternateAccess: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(filepath.Join(s.dir(id), "journal", "00000003.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Confirm(t.Context(), id); !errors.Is(err, ErrIntegrity) || !errors.Is(err, ErrReverted) {
+		t.Fatal("incomplete journal", err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "90" {
+		t.Fatal(string(b), err)
+	}
+}
+
+func TestRollbackDuringExtend(t *testing.T) {
+	s := testStore(t)
+	path := filepath.Join(s.Root, "value")
+	fixtureFile(t, path, "90")
+	s.Runtime = fakeRuntime(path)
+	ctx := t.Context()
+	id, err := s.Apply(ctx, trialPlan(), Options{Authorized: true, AlternateAccess: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Runtime.Arm = func(context.Context, string, uint64, time.Duration) error {
+		if err := s.Recover(ctx, id); !errors.Is(err, ErrBusy) {
+			t.Fatal(err)
+		}
+		return nil
+	}
+	if err := s.Extend(ctx, id, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Recover(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "90" {
+		t.Fatal(string(b), err)
+	}
+}
+
 func TestPreparedCrash(t *testing.T) {
 	if root := os.Getenv("TUNER_CRASH_TEST"); root != "" {
 		s, e := Open(root)

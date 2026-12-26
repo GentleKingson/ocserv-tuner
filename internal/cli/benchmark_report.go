@@ -171,6 +171,11 @@ func readBenchmark(root, id string) (benchmark.Comparison, error) {
 // Queue diagnostics can include interface names, file paths and command errors.
 // Only copy a known explanation into a shared report, including older reports.
 func sharedSkipReason(reason string) string {
+	for _, label := range []string{"CPU quota unavailable", "memory headroom unavailable"} {
+		if strings.HasPrefix(reason, label+":") {
+			return label
+		}
+	}
 	if !strings.HasPrefix(reason, "queue ") {
 		return reason
 	}

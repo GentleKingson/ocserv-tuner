@@ -18,7 +18,7 @@ const (
 	newQdisc         = 36
 	delQdisc         = 37
 	requestAck       = 0x5
-	createReplace    = 0x500
+	createExclusive  = 0x600
 	tcRoot           = 0xffffffff
 	tcaKind          = 1
 	tcaOptions       = 2
@@ -29,7 +29,7 @@ const (
 	fqFlowMaxRate    = 7
 )
 
-func queueRequest(q QueueImage) ([]byte, error) {
+func queueRequest(q QueueImage, before *QueueImage) ([]byte, error) {
 	if q.Index <= 0 || q.Index > math.MaxInt32 {
 		return nil, fmt.Errorf("invalid interface index")
 	}
@@ -40,20 +40,39 @@ func queueRequest(q QueueImage) ([]byte, error) {
 	order.PutUint32(msg[8:], 1)
 	order.PutUint32(msg[20:], uint32(q.Index))
 	order.PutUint32(msg[28:], tcRoot)
+	fq := &q
+	if q.Handle == "0:" {
+		// RTM_DELQDISC must match the trial root under RTNL, not just
+		// whichever root happens to be installed after the last read.
+		if before == nil || before.Kind != "fq" {
+			return nil, fmt.Errorf("missing expected fq root")
+		}
+		fq = before
+	}
+	handle, err := strconv.ParseUint(strings.TrimSuffix(fq.Handle, ":"), 16, 16)
+	if err != nil || handle == 0 {
+		return nil, fmt.Errorf("invalid fq handle %q", fq.Handle)
+	}
+	order.PutUint32(msg[24:], uint32(handle)<<16)
+	msg = order.AppendUint16(msg, 7)
+	msg = order.AppendUint16(msg, tcaKind)
+	msg = append(msg, 'f', 'q', 0, 0)
 	if q.Handle == "0:" {
 		order.PutUint16(msg[4:], delQdisc)
 		order.PutUint16(msg[6:], requestAck)
 	} else {
-		handle, err := strconv.ParseUint(strings.TrimSuffix(q.Handle, ":"), 16, 16)
-		if err != nil || handle == 0 {
-			return nil, fmt.Errorf("invalid fq handle %q", q.Handle)
-		}
 		order.PutUint16(msg[4:], newQdisc)
-		order.PutUint16(msg[6:], requestAck|createReplace)
-		order.PutUint32(msg[24:], uint32(handle)<<16)
-		msg = order.AppendUint16(msg, 7)
-		msg = order.AppendUint16(msg, tcaKind)
-		msg = append(msg, 'f', 'q', 0, 0)
+		// Never replace an explicit root installed after the last read.
+		flags := uint16(requestAck)
+		switch {
+		case before == nil:
+			return nil, fmt.Errorf("missing expected root")
+		case before.Handle == "0:" && before.Kind == "fq_codel":
+			flags |= createExclusive
+		case before.Handle != q.Handle || before.Kind != "fq":
+			return nil, fmt.Errorf("unexpected fq root")
+		}
+		order.PutUint16(msg[6:], flags)
 		options := len(msg)
 		msg = order.AppendUint16(msg, 0)
 		msg = order.AppendUint16(msg, tcaOptions)
