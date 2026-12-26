@@ -383,6 +383,34 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 		t.Error("wrong default_qdisc accepted")
 	}
 	fixtureFile(t, defaultPath, "fq_codel\n")
+	t.Run("LegacyClassDump", func(t *testing.T) {
+		var plain string
+		var dumpErr error
+		run := func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+			switch strings.Join(args, " ") {
+			case "-j class show dev vpns0":
+				return nil, nil
+			case "class show dev vpns0":
+				return []byte(plain), dumpErr
+			}
+			return a.Run(ctx, cmd, args...)
+		}
+		if q, err := network.ReadQueueAt(ctx, run, "vpns0", root); err != nil || string(q.Classes) != "[]" {
+			t.Fatal(q, err)
+		}
+		plain = "class htb 1:1 root\n"
+		if _, err := network.ReadQueueAt(ctx, run, "vpns0", root); err == nil {
+			t.Fatal("ignored class")
+		}
+		plain, dumpErr = "", os.ErrPermission
+		if _, err := network.ReadQueueAt(ctx, run, "vpns0", root); !errors.Is(err, os.ErrPermission) {
+			t.Fatal(err)
+		}
+	})
+	filters = ""
+	if _, err = network.ReadQueueAt(ctx, a.Run, "vpns0", root); err == nil {
+		t.Fatal("missing filter evidence accepted")
+	}
 	filters = "[{}]"
 	if _, err = network.ReadQueueAt(ctx, a.Run, "vpns0", root); err == nil {
 		t.Fatal("filter ignored")

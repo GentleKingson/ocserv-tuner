@@ -183,6 +183,18 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 		if e != nil {
 			return q, e
 		}
+		// Older iproute2 lacks JSON output for class dumps. Confirm the
+		// empty dump in text mode before recording an empty class list.
+		if probe.kind == "class" && len(data) == 0 {
+			plain, err := run(ctx, "tc", args[1:]...)
+			if err != nil {
+				return q, err
+			}
+			if len(plain) != 0 {
+				return q, fmt.Errorf("queue has dependent objects")
+			}
+			data = []byte("[]")
+		}
 		*probe.out = data
 	}
 	raw, e = run(ctx, "tc", "-j", "-d", "qdisc", "show", "dev", dev)
