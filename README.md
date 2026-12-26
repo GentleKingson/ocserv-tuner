@@ -1,6 +1,6 @@
 # ocserv-tuner
 
-[English](README.en.md) · [v0.1.2 验收说明](docs/v0.1.2.md) · [v0.1.1 版本说明](docs/v0.1.1.md) · [v0.1.0 版本说明](docs/v0.1.0.md) · [Apache-2.0 许可证](LICENSE)
+[English](README.en.md) · [v0.1.2 版本说明](docs/v0.1.2.md) · [v0.1.1 版本说明](docs/v0.1.1.md) · [v0.1.0 版本说明](docs/v0.1.0.md) · [Apache-2.0 许可证](LICENSE)
 
 通过一个 Go CLI 检查 ocserv、Linux 网络和 VPN 实际表现。先诊断、预览，再明确授权变更。服务端面向 Debian 12/13、Ubuntu 22.04/24.04/26.04 x64。客户端面向 Linux 和 Windows x64、macOS x64 和 ARM64。
 

@@ -1,6 +1,6 @@
 # 构建与发布
 
-make check 执行格式、vet 和测试。另跑 go test -race -timeout 120s ./...。make dist VERSION=v0.1.1 在 dist 生成五份归档和 SHA256SUMS，用临时密钥验证并拒绝损坏的服务端副本。本地示例版本仅用于构建。项目采用 [Apache-2.0](LICENSE)，验收代码保留[上游声明](tests/acceptance/NOTICE)和[上游许可证](tests/acceptance/LICENSE.ocserv-pkg)。
+make check 执行格式、vet 和测试。另跑 go test -race -timeout 120s ./...。make dist VERSION=v0.1.2 在 dist 生成五份归档和 SHA256SUMS，用临时密钥验证并拒绝损坏的服务端副本。本地示例版本仅用于构建。项目采用 [Apache-2.0](LICENSE)，验收代码保留[上游声明](tests/acceptance/NOTICE)和[上游许可证](tests/acceptance/LICENSE.ocserv-pkg)。
 
 ## 首次发布配置清单
 
@@ -10,7 +10,7 @@ make check 执行格式、vet 和测试。另跑 go test -race -timeout 120s ./.
 
 ## 每次发布前
 
-- [ ] 对照 [v0.1.1 版本说明](docs/v0.1.1.md) 检查待发布提交、构建和验收记录。确认同名标签、草稿和正式版本均不存在。工作流使用自动生成的说明，仓库中的版本说明需单独链接或引用。
+- [ ] 对照 [v0.1.2 版本说明](docs/v0.1.2.md) 检查待发布提交、构建和验收记录。确认同名标签、草稿和正式版本均不存在。工作流使用自动生成的说明，仓库中的版本说明需单独链接或引用。
 - [ ] 沿用已有的签名密钥。核对标签规则、审批人及环境中的密钥和变量名称，无需重复首次配置。
 - [ ] 获得正式发布确认后再推送版本标签。批准 `release` 前复核标签指向的提交和工作流内容。审批通过后，工作流会签名、上传、回读校验并自动公开版本。
 
