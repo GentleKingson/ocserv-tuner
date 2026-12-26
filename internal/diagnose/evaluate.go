@@ -121,7 +121,13 @@ func Evaluate(s system.Snapshot) []Finding {
 		if ok && prior && used >= 0.9 && initial >= 0.9 && hasIdle && idle > 0.1 && hasSteal && steal < 0.1 && worker.Status == "valid" && worker.Value < 90 {
 			conf = "confirmed"
 		}
-		fs.add("UDP-001", prefix, "high", conf, fmt.Sprintf("socket_drops=%d", v.Value), fmt.Sprintf("Udp.RcvbufErrors=%d", d["Udp.RcvbufErrors"].Value))
+		drops := d["Udp.RcvbufErrors"].Value
+		evidence := []string{fmt.Sprintf("socket_drops=%d", v.Value), fmt.Sprintf("Udp.RcvbufErrors=%d", drops)}
+		if in := d["Udp.InDatagrams"]; in.Status == "valid" {
+			rate := float64(drops) / (float64(in.Value) + float64(drops))
+			evidence = append(evidence, fmt.Sprintf("namespace_udp_overflow=%.2f%%", 100*rate))
+		}
+		fs.add("UDP-001", prefix, "high", conf, evidence...)
 	}
 	sort.Slice(fs, func(i, j int) bool {
 		if fs[i].Scope == fs[j].Scope {

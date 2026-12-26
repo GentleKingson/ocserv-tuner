@@ -49,8 +49,20 @@ func TestReconnectDeadline(t *testing.T) {
 		}
 		return benchmark.Summary{Complete: true}, nil
 	})
-	if e == nil || !restored || calls != 2 || len(delays) != 2 || delays[1] != 300*time.Second {
+	if e == nil || !restored || calls != 2 || len(delays) != 2 || delays[1] != 330*time.Second {
 		t.Fatal(e, restored, calls, delays)
+	}
+	restored = false
+	p.Mode = tuning.Throughput
+	p.Digest = p.Hash()
+	rates := []float64{100, 70}
+	c, e := runTrial(t.Context(), s, p, profile, transaction.Options{Authorized: true, AlternateAccess: true}, func(context.Context, benchmark.Profile) (benchmark.Summary, error) {
+		bps := rates[0]
+		rates = rates[1:]
+		return benchmark.Summary{Complete: true, BPS: bps}, nil
+	})
+	if e != nil || !restored || c.Verdict != "Regressed" {
+		t.Fatal(c, e, restored)
 	}
 }
 

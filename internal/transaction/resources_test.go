@@ -285,7 +285,7 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 			if len(msg) != 36 || order.Uint16(msg[6:]) != 5 {
 				t.Fatal("invalid delete", msg)
 			}
-			queue = codel
+			queue = strings.Replace(codel, "1334", fmt.Sprint(mtu), 1)
 		case 36:
 			if len(msg) != 88 || order.Uint16(msg[6:]) != 0x505 || string(msg[40:43]) != "fq\x00" || order.Uint16(msg[44:]) != 44 || order.Uint16(msg[46:]) != 2 {
 				t.Fatal("invalid fq", msg)
@@ -363,7 +363,11 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 			t.Fatal(queue, err)
 		}
 	})
-	for _, bad := range []string{strings.Replace(limited, "30000000", "4294967296", 1), strings.Replace(limited, "orphan_mask", "custom", 1), strings.Replace(limited, "589824", "1", 1)} {
+	queue = strings.NewReplacer(`"priomap "`, `"priomap"`, `"weights "`, `"weights"`).Replace(limited)
+	if actual, err := network.ReadQueueAt(ctx, a.Run, "vpns0", root); err != nil || !actual.Equal(q) {
+		t.Fatal(actual, err)
+	}
+	for _, bad := range []string{strings.Replace(limited, "30000000", "4294967296", 1), strings.Replace(limited, "orphan_mask", "custom", 1), strings.Replace(limited, "589824", "1", 1), strings.Replace(queue, "589824", "1", 1)} {
 		queue = bad
 		if _, err = network.ReadQueueAt(ctx, a.Run, "vpns0", root); err == nil {
 			t.Fatal("accepted", bad)
@@ -385,11 +389,57 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 	}
 	filters = "[]"
 	op.Before, op.Target = "fq_codel", "fq maxrate 240000000"
-	// ocserv negotiated the MTU after the original root was created.
-	queue = strings.Replace(codel, `"quantum":1334`, `"quantum":1500`, 1)
-	if _, err = a.Prepare(ctx, op, false); err == nil || !strings.Contains(err.Error(), "1500") || !strings.Contains(err.Error(), "1334") {
-		t.Errorf("expected diagnostic for unrestorable default root, got %v", err)
-	}
+	t.Run("NegotiatedMTU", func(t *testing.T) {
+		defer func() { queue, fail = codel, false }()
+		initial := strings.Replace(codel, "1334", "1500", 1)
+		for _, bad := range []string{
+			strings.Replace(codel, "1334", "1400", 1),
+			strings.Replace(initial, "4999", "4998", 1),
+			strings.Replace(initial, `"ecn":true`, `"ecn":false`, 1),
+		} {
+			queue = bad
+			if _, err := a.Prepare(ctx, op, false); err == nil {
+				t.Fatal("accepted", bad)
+			}
+		}
+		queue = initial
+		trial, err := a.Prepare(ctx, op, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := writes
+		if err := a.Execute(ctx, trial, Undo); err != nil || writes != before {
+			t.Fatal("untouched root", err)
+		}
+		queue = codel
+		if err := a.Execute(ctx, trial, Trial); !errors.Is(err, ErrDrift) || writes != before {
+			t.Fatal("trial accepted quantum drift", err)
+		}
+		queue = initial
+		for _, lostACK := range []bool{false, true} {
+			fail = lostACK
+			for _, phase := range []Phase{Trial, Undo} {
+				err := a.Execute(ctx, trial, phase)
+				if lostACK && !errors.Is(err, context.DeadlineExceeded) || !lostACK && err != nil {
+					t.Fatal(phase, err)
+				}
+			}
+			before += 2
+			if err := a.Execute(ctx, trial, Undo); err != nil || writes != before || queue != codel || trial.Queue.Options["quantum"] != 1500 {
+				t.Fatal("recovery", err, queue, writes)
+			}
+			queue = initial
+		}
+		fail = false
+		if err := a.Execute(ctx, trial, Trial); err != nil {
+			t.Fatal(err)
+		}
+		stale := a
+		stale.sendQueue = func(context.Context, []byte) error { queue = initial; return nil }
+		if err := stale.Execute(ctx, trial, Undo); !errors.Is(err, ErrDrift) {
+			t.Fatal("accepted stale quantum after delete", err)
+		}
+	})
 	queue = codel
 	en, err = a.Prepare(ctx, op, false)
 	if err != nil {
@@ -402,20 +452,34 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 		}
 		before := writes
 		mtu = 1400
-		if err := a.Execute(ctx, en, Undo); !errors.Is(err, ErrDrift) || writes != before {
-			t.Fatal("ignored MTU change", err)
+		if err := a.Execute(ctx, en, Verify); !errors.Is(err, ErrDrift) || writes != before {
+			t.Fatal("verify ignored MTU change", err)
 		}
-		mtu = 1334
+		installed := queue
+		queue = strings.Replace(installed, "2668", "2800", 1)
+		if err := a.Execute(ctx, en, Undo); !errors.Is(err, ErrDrift) || writes != before {
+			t.Fatal("ignored fq option drift", err)
+		}
+		queue = installed
 		fixtureFile(t, defaultPath, "fq")
 		if err := a.Execute(ctx, en, Undo); err == nil || writes != before {
 			t.Fatal("deleted despite default change", err)
 		}
+		fixtureFile(t, defaultPath, "fq_codel")
+		if err := a.Execute(ctx, en, Undo); err != nil || writes != before+1 || queue != strings.Replace(codel, "1334", "1400", 1) || en.Queue.MTU != 1334 || en.Desired.MTU != 1334 {
+			t.Fatal("failed to restore at current MTU", err, queue)
+		}
 	})
 	t.Run("FQAutoFinalSend", func(t *testing.T) {
 		guarded := a
-		intent := tuning.Intent{Device: q.Device, Dedicated: true, QueuePeak: 1, ActiveFlows: 1, Egress: 266666667,
-			Baseline: tuning.FQBaseline{Identity: q.Identity, Flows: 1, Pressure: true, RTT: 80 * time.Millisecond, Source: "10.78.0.1", Peer: "10.78.0.2", Collected: time.Now()}}
-		trial := en
+		intent := tuning.Intent{Mode: tuning.Latency, Device: q.Device, Dedicated: true, QueuePeak: 1, ActiveFlows: 1, Egress: 250000000,
+			Baseline: tuning.FQBaseline{Identity: q.Identity, MTU: 1334, Flows: 1, Pressure: true, LoadedMS: 100, CongestedRounds: 2, Rounds: 2, BPS: 230000000, RTT: time.Millisecond, Source: "10.78.0.1", Peer: "10.78.0.2", Collected: time.Now()}}
+		auto := op
+		auto.FlowLimit = 100
+		trial, err := a.Prepare(ctx, auto, false)
+		if err != nil {
+			t.Fatal(err)
+		}
 		trial.fqTrial = &intent
 		reads, routes := 0, 0
 		guarded.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -455,6 +519,56 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 			t.Fatal(err, routes, queue)
 		}
 	})
+	for _, scenario := range []string{"LostDeleteACK", "Disconnected"} {
+		t.Run(scenario, func(t *testing.T) {
+			defer func() { mtu, queue, fail = 1334, codel, false }()
+			queue = strings.Replace(codel, "1334", "1500", 1)
+			s := testStore(t)
+			s.Runtime = fakeRuntime("")
+			s.Runtime.Prepare, s.Runtime.Execute = a.Prepare, a.Execute
+			p := trialPlan()
+			p.Operations[0] = op
+			p.Operations[0].Activation, p.Operations[0].Risk = "runtime", "high"
+			p.Digest = p.Hash()
+			id, err := s.Apply(ctx, p, Options{Authorized: true, AlternateAccess: true, Temporary: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "LostDeleteACK" {
+				fail = true
+				if err := s.Recover(ctx, id); !errors.Is(err, context.DeadlineExceeded) || queue != codel {
+					t.Fatal(err, queue)
+				}
+				mtu, fail = 1400, false
+				queue = strings.Replace(codel, "1334", "1350", 1)
+				if err := s.Recover(ctx, id); err == nil {
+					t.Fatal("accepted unrecorded quantum")
+				}
+				queue = codel
+			} else {
+				gone := a
+				links := `[{"ifindex":1,"ifname":"lo"},{"ifindex":3,"ifname":"renamed"}]`
+				gone.Run = func(_ context.Context, cmd string, args ...string) ([]byte, error) {
+					if cmd == "ip" && strings.Join(args, " ") == "-j link show" {
+						return []byte(links), nil
+					}
+					return nil, os.ErrNotExist
+				}
+				s.Runtime.Execute = gone.Execute
+				if err := s.Recover(ctx, id); err == nil {
+					t.Fatal("ignored renamed tunnel")
+				}
+				links = `[{"ifindex":1,"ifname":"lo"},{"ifindex":5,"ifname":"vpns0"}]`
+			}
+			before := writes
+			if err := s.Recover(ctx, id); err != nil || writes != before {
+				t.Fatal(err, writes)
+			}
+			if active, err := s.Active(); err != nil || active.ID != "" {
+				t.Fatal(active, err)
+			}
+		})
+	}
 	t.Run("TUNAfterReboot", func(t *testing.T) {
 		booted := a
 		booted.Boot = true

@@ -23,6 +23,28 @@ func TestResourceDelta(t *testing.T) {
 	}
 }
 
+func TestDownloadRates(t *testing.T) {
+	snapshot := func(n uint64) system.Path {
+		return system.Path{Metrics: map[string]system.Measurement[uint64]{
+			"tcp_out": system.Valid("tcp", n*100), "retrans": system.Valid("tcp", n),
+			"udp_in": system.Valid("udp", n*49), "udp_overflows": system.Valid("udp", n),
+		}}
+	}
+	d := resourceDelta(snapshot(7), snapshot(8))
+	s := Sample{Status: "complete", Round: Round{Direction: "download"}, Server: d, Client: d}
+	if r, o := s.DownloadRates(); r != .01 || o != .02 {
+		t.Fatal(r, o)
+	}
+	s.Server = resourceDelta(snapshot(8), snapshot(7))
+	if r, o := s.DownloadRates(); r != -1 || o != .02 {
+		t.Fatal(r, o)
+	}
+	s.Client = resourceDelta(snapshot(8), snapshot(8))
+	if r, o := s.DownloadRates(); r != -1 || o != -1 {
+		t.Fatal(r, o)
+	}
+}
+
 func TestMixedStreamRate(t *testing.T) {
 	s := Session{Profile: Profile{Flows: 4}}
 	if !s.reserve("download", 1) || s.reserve("download", 4) {

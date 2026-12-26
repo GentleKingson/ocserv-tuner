@@ -11,9 +11,13 @@ import (
 type FQBaseline struct {
 	Identity, Peer, Source, Reason string
 	Collected                      time.Time
-	Flows                          uint64
+	Flows, MTU                     uint64
 	RTT                            time.Duration
 	Pressure                       bool
+	BPS, LoadedMS, Fairness        float64
+	Retrans, Overflow, CPU         float64
+	Rounds, CongestedRounds        int
+	RetransRounds                  int
 }
 
 type Intent struct {

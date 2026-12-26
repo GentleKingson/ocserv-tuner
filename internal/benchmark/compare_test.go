@@ -1,9 +1,119 @@
 package benchmark
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestPairedGroups(t *testing.T) {
+	var a, b []Sample
+	for i, rate := range []float64{100, 500, 1000} {
+		for _, flows := range []int{1, 4} {
+			x := Sample{Status: "complete", Round: Round{Number: i + 1, Direction: "download", Flows: flows, Bytes: 100}, Bytes: 100, Warmup: 1, Duration: time.Second, BPS: rate}
+			a = append(a, x)
+			if flows == 1 {
+				x.BPS *= 1.2
+			}
+			b = append(b, x)
+		}
+	}
+	check := func(before, after []Sample, want string) {
+		t.Helper()
+		got := Compare(Summarize(before), Summarize(after), "throughput")
+		if got.Verdict != want {
+			t.Fatal(got.Verdict, got.Reason, want)
+		}
+	}
+	check(a[:2], b[:2], "Inconclusive")
+	b[0].BPS = 1 // one outlier cannot hide a consistent paired gain
+	check(a, b, "Improved")
+	for i := range b {
+		if b[i].Round.Flows == 4 {
+			b[i].BPS *= .8
+		}
+	}
+	slices.Reverse(b)
+	check(a, b, "Trade-off")
+	b[0] = b[2]
+	check(a, b, "Inconclusive")
+	if pairedEffect([]float64{-5, 1, 9}) != 0 || pairedEffect([]float64{0, 0, 100}) != 0 {
+		t.Fatal("noise or isolated spike treated as evidence")
+	}
+}
+
+func TestPairedCosts(t *testing.T) {
+	var a, b []Sample
+	for n := 1; n <= 3; n++ {
+		x := Sample{Status: "complete", Round: Round{Number: n, Direction: "download", Flows: 4, Bytes: 100}, Bytes: 100, Warmup: 1, Duration: time.Second, BPS: 100, Fairness: 1,
+			RTT: Latency{Count: 20, P50: 50, P95: 60}, Loaded: Latency{Count: 20, P50: 60},
+			Server: Resources{TCPOut: new(uint64(1000)), Retrans: new(uint64(0))}, Client: Resources{UDPIn: new(uint64(1000)), UDPOverflows: new(uint64(0))}}
+		a = append(a, x)
+		x.BPS = 120
+		b = append(b, x)
+	}
+	for _, tc := range []struct {
+		mode   string
+		change func(*Sample)
+	}{
+		{"latency", func(s *Sample) { s.Loaded.P50 = 100 }},
+		{"stability", func(s *Sample) { s.Server.Retrans = new(uint64(20)) }},
+		{"stability", func(s *Sample) { s.Client.UDPOverflows = new(uint64(20)) }},
+		{"balanced", func(s *Sample) { s.Fairness = .7 }},
+	} {
+		after := slices.Clone(b)
+		for i := range after {
+			tc.change(&after[i])
+		}
+		for _, mode := range []string{tc.mode, "balanced", "throughput"} {
+			want := "Trade-off"
+			if mode == "latency" || mode == "stability" {
+				want = "Regressed"
+			}
+			if got := Compare(Summarize(a), Summarize(after), mode); got.Verdict != want {
+				t.Fatal(mode, got.Verdict, want)
+			}
+		}
+	}
+}
+
+func TestSustainedHighRTTLoad(t *testing.T) {
+	var before, after []Sample
+	for round := 1; round <= 3; round++ {
+		x := Sample{Status: "complete", Sustained: true, Round: Round{Number: round, Direction: "download", Flows: 1, Bytes: 200}, Bytes: 150, WindowBytes: 100, Warmup: time.Second, Duration: 4 * time.Second, BPS: 200,
+			RTT: Latency{Count: 20, P50: 160, P95: 165}, Loaded: Latency{Count: 12, P50: 220}}
+		before = append(before, x)
+		x.Loaded.P50 = 175
+		after = append(after, x)
+	}
+	if c := Compare(Summarize(before), Summarize(after), "latency"); c.Verdict != "Improved" || c.Before.Loaded != 60 || c.After.Loaded != 15 {
+		t.Fatal(c)
+	}
+	for i := range before {
+		for _, v := range []*Sample{&before[i], &after[i]} {
+			v.Round.Bytes, v.Bytes = 2000000, 1500000
+			v.WindowBytes, v.BPS = 1000000, 2000000
+		}
+		before[i].StartupBytes = new(uint64(300000))
+		after[i].StartupBytes = new(uint64(200000))
+	}
+	if c := Compare(Summarize(before), Summarize(after), "latency"); c.Verdict != "Trade-off" {
+		t.Fatal(c)
+	}
+	if c := Compare(Summarize(after), Summarize(before), "throughput"); c.Verdict == "Improved" {
+		t.Fatal("startup alone promoted sustained throughput")
+	}
+	for i := range after {
+		after[i].StartupBytes = before[i].StartupBytes
+		after[i].Loaded.Count = 4
+		after[i].WindowBytes, after[i].BPS = 1200000, 2400000
+	}
+	for _, mode := range []string{"balanced", "latency", "throughput", "stability"} {
+		if c := Compare(Summarize(before), Summarize(after), mode); c.Verdict != "Inconclusive" {
+			t.Error(mode, c.Verdict)
+		}
+	}
+}
 
 func TestZeroAndMismatch(t *testing.T) {
 	a := Summary{Complete: true, BPS: 100, Outer: "TLS"}

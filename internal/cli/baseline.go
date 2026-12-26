@@ -66,19 +66,55 @@ func downloadEvidence(ctx context.Context, run system.Command, s benchmark.Summa
 	}
 	// Use the most recent matching download. A later clean round supersedes
 	// earlier pressure, even when the report contains several flow counts.
-	var latest benchmark.Sample
+	var latest tuning.FQBaseline
+	seen := make(map[int]bool)
+	last, congested, retrans := 0, 0, 0
+	var latestRetrans bool
 	for _, v := range s.Samples {
 		r := v.Round
-		if r.Direction == "download" && r.Flows > 0 && uint64(r.Flows) == flows && r.Number > latest.Round.Number {
-			latest = v
+		if r.Direction != "download" || r.Flows <= 0 || uint64(r.Flows) != flows {
+			continue
+		}
+		idle := v.RTT
+		if r.Number < 1 || r.Number > 7 || seen[r.Number] || r.Path != "B" || r.Outer != "DTLS" || r.Target != t.Source || v.Status != "complete" || idle.Count < 1 || idle.P50 <= 0 || idle.P50 > float64(r.Duration)/float64(time.Millisecond) {
+			return tuning.FQBaseline{Reason: "invalid matching DTLS download or idle RTT"}
+		}
+		seen[r.Number] = true
+		b := tuning.FQBaseline{
+			Identity: t.Identity, Peer: t.Peer, Source: t.Source, Collected: t.Collected,
+			Flows: flows, RTT: time.Duration(idle.P50 * float64(time.Millisecond)), Pressure: v.DownloadPressure(),
+			BPS: v.BPS, Fairness: v.Fairness, MTU: q.MTU,
+		}
+		b.Retrans, b.Overflow = v.DownloadRates()
+		if idle.Count >= 5 && v.Loaded.Count >= 5 {
+			b.LoadedMS = max(0, v.Loaded.P50-idle.P50)
+		}
+		for _, cpu := range []*float64{v.Client.CPU, v.Server.CPU} {
+			if cpu != nil {
+				b.CPU = max(b.CPU, *cpu)
+			}
+		}
+		if v.Short || v.Duration < time.Second || r.Rate != 0 {
+			b.Reason = "requires an uncapped download lasting at least one second"
+		} else if b.Congested() {
+			congested++
+		}
+		// Namespace counters can include unrelated traffic. Require a large
+		// sustained sample and independent evidence of a performance problem.
+		loss := b.Reason == "" && v.Sustained && v.Server.TCPOut != nil && *v.Server.TCPOut >= 1000 && b.Retrans >= .005
+		if loss {
+			retrans++
+		}
+		if r.Number > last {
+			last, latest, latestRetrans = r.Number, b, loss
 		}
 	}
-	r, idle := latest.Round, latest.RTT
-	if r.Path != "B" || r.Outer != "DTLS" || r.Target != t.Source || latest.Status != "complete" || idle.Count < 1 || idle.P50 <= 0 || idle.P50 > float64(r.Duration)/float64(time.Millisecond) {
+	if last == 0 {
 		return tuning.FQBaseline{Reason: "missing matching DTLS download, flow count or idle RTT"}
 	}
-	return tuning.FQBaseline{
-		Identity: t.Identity, Peer: t.Peer, Source: t.Source, Collected: t.Collected,
-		Flows: flows, RTT: time.Duration(idle.P50 * float64(time.Millisecond)), Pressure: latest.DownloadPressure(),
+	latest.Rounds, latest.CongestedRounds = len(seen), congested
+	if latestRetrans {
+		latest.RetransRounds = retrans
 	}
+	return latest
 }

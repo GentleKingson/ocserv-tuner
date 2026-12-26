@@ -98,6 +98,28 @@ func TestStandardAndFullReceipts(t *testing.T) {
 	}
 }
 
+func TestSlowControlEcho(t *testing.T) {
+	t.Parallel()
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	s := Session{control: client, budget: NewBudget(1024)}
+	s.budget.until = time.Now().Add(6 * time.Second)
+	go func() {
+		if ping, err := readFrame(server); err == nil {
+			time.Sleep(3100 * time.Millisecond)
+			writeFrame(server, ping)
+		}
+	}()
+	if got, err := s.Echo(t.Context(), 1, 0); err != nil || got.Count != 1 {
+		t.Fatal(got, err)
+	}
+	s.budget.until = time.Now().Add(50 * time.Millisecond)
+	if _, err := s.Echo(t.Context(), 1, 0); err == nil || time.Since(s.budget.until) > time.Second {
+		t.Fatal("control echo ignored session deadline", err)
+	}
+}
+
 func TestSustainedWindow(t *testing.T) {
 	for _, direction := range []string{"download", "upload", "both"} {
 		t.Run(direction, func(t *testing.T) {
@@ -119,13 +141,16 @@ func TestSustainedWindow(t *testing.T) {
 				t.Fatal(summary, err)
 			}
 			v := summary.Samples[0]
+			if (v.StartupBytes != nil) != (direction == "download") || v.StartupBytes != nil && (*v.StartupBytes < 350000 || *v.StartupBytes > 500000) {
+				t.Fatal("unexpected first second", v)
+			}
 			if !v.Sustained || v.Round.Flows != 4 || v.Duration != 4*time.Second || v.Warmup != time.Second || v.Bytes > 2500000 || v.Bytes <= v.WindowBytes || v.WindowBytes < 1700000 || v.BPS != float64(v.WindowBytes)*2 {
 				t.Fatal(v)
 			}
 			if err = client.Finish(summary); err != nil {
 				t.Fatal(err)
 			}
-			if result, err := server.Result(); err != nil || result.BPS != v.BPS {
+			if result, err := server.Result(); err != nil || result.BPS != v.BPS || v.Fairness <= 0 || v.Fairness > 1 || result.Samples[0].Fairness != v.Fairness {
 				t.Fatal(result, err)
 			}
 		})
@@ -169,8 +194,9 @@ func TestSustainedReceiverBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := new(tailConn)
 			c.input.Write(tc.raw)
-			got, err := receiveWindow(c, frame{Bytes: 3}, time.Now().Add(-tc.elapsed))
-			if (err == nil) != tc.valid || tc.valid && (got.Bytes != 1 || got.WindowBytes != 0) {
+			var startup uint64
+			got, err := receiveWindow(c, frame{Bytes: 3}, time.Now().Add(-tc.elapsed), &startup)
+			if (err == nil) != tc.valid || tc.valid && (got.Bytes != 1 || got.WindowBytes != 0 || startup != 0) {
 				t.Fatal(got, err)
 			}
 		})
@@ -218,14 +244,19 @@ func TestSustainedRateBudget(t *testing.T) {
 }
 
 func TestLegacyFinishWire(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { testLegacyFinishWire(t, true) })
+	t.Run("receipts-only", func(t *testing.T) { testLegacyFinishWire(t, false) })
+}
+
+func testLegacyFinishWire(t *testing.T, legacy bool) {
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
 	s := Session{control: client, budget: NewBudget(1024)}
-	s.legacy.Store(true)
+	s.legacy.Store(legacy)
 	s.budget.until = time.Now().Add(3 * time.Second)
 	server.SetDeadline(s.budget.until)
-	summary := Summary{Samples: []Sample{{Short: true, Client: Resources{Timeouts: new(uint64(1)), UDPOverflows: new(uint64(2))}}}}
+	summary := Summary{Samples: []Sample{{Short: true, StartupBytes: new(uint64(50)), Fairness: .9, Client: Resources{Timeouts: new(uint64(1)), UDPOverflows: new(uint64(2)), TCPOut: new(uint64(30)), UDPIn: new(uint64(20))}}}}
 	done := make(chan error, 1)
 	go func() { done <- s.Finish(summary) }()
 	msg, err := readFrame(server)
@@ -236,8 +267,13 @@ func TestLegacyFinishWire(t *testing.T) {
 	if _, err := io.ReadFull(server, raw); err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"Short", "UDPOverflows", "Timeouts", "WindowBytes", "Sustained"} {
+	for _, field := range []string{"Fairness", "TCPOut", "UDPIn", "StartupBytes", "WindowBytes", "Sustained"} {
 		if strings.Contains(string(raw), field) {
+			t.Fatal(string(raw))
+		}
+	}
+	for _, field := range []string{"Short", "UDPOverflows", "Timeouts"} {
+		if strings.Contains(string(raw), field) == legacy {
 			t.Fatal(string(raw))
 		}
 	}
@@ -372,7 +408,7 @@ func TestSustainedRejectsEmptyStream(t *testing.T) {
 	if err := writeFrame(&c.input, frame{Kind: "sent", Seq: 4, Bytes: 1, Sustained: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.streamWindow(t.Context(), c, f, group.clock()); err != errSustainedBudget {
+	if _, err := s.streamWindow(t.Context(), c, f, group.clock(), new(uint64)); err != errSustainedBudget {
 		t.Error("client accepted tail-only download", err)
 	}
 }

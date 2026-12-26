@@ -116,7 +116,15 @@ UNIT
         test "$(systemctl is-active ocserv)" = inactive
         ;;
     tools)
-        "${install[@]}" nftables iproute2
+        "${install[@]}" nftables iproute2 kmod
+        # Some Ubuntu cloud kernels split queue disciplines into modules-extra.
+        if ! modprobe sch_fq || ! modprobe sch_fq_codel; then
+            "${install[@]}" "linux-modules-extra-$(uname -r)"
+            modprobe sch_fq
+            modprobe sch_fq_codel
+        fi
+        # Only the disposable guest, before ocserv creates any client TUN.
+        sysctl -qw net.core.default_qdisc=fq_codel
         ;;
     setup)
         network

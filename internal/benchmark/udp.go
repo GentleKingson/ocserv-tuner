@@ -157,7 +157,7 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 		b[40] = kind
 		sign(s.key, b)
 		start := time.Now()
-		c.SetDeadline(minTime(start.Add(500*time.Millisecond), s.budget.until))
+		c.SetDeadline(minTime(start.Add(3*time.Second), s.budget.until))
 		if _, e := c.Write(b); e != nil {
 			return 0, e
 		}
@@ -237,6 +237,8 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 			return sample, e
 		}
 		end := count * uint64(index+1) / 6
+		stageStart := base + sent
+		pending := end - sent
 		for sent < end {
 			if e = sleep(ctx, delay); e != nil {
 				return sample, e
@@ -257,9 +259,9 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 			}
 			sent++
 		}
-		timeout := time.After(500 * time.Millisecond)
+		timeout := time.After(3 * time.Second)
 	collect:
-		for uint64(len(replies)) < sent {
+		for pending > 0 {
 			var a arrival
 			select {
 			case a = <-arrivals:
@@ -281,6 +283,9 @@ func (s *Session) datagrams(ctx context.Context, r Round) (Sample, error) {
 				continue
 			}
 			replies[seq] = true
+			if seq > stageStart {
+				pending--
+			}
 			times = append(times, a.at-when)
 			sample.Bytes += uint64(size)
 		}

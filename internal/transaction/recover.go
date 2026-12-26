@@ -82,7 +82,7 @@ func (s *Store) recover(ctx context.Context, id ID, g uint64) error {
 			if en.Stage == "reverted" {
 				reverted[key] = true
 			}
-			if en.Stage == "applied" || en.Stage == "verified" {
+			if en.Stage == "applied" || en.Stage == "verified" || en.Stage == "restoring-default" {
 				applied[key] = en
 			}
 		}
@@ -102,6 +102,12 @@ func (s *Store) recover(ctx context.Context, id ID, g uint64) error {
 			if err := s.Record(id, en); err != nil {
 				failures = errors.Join(failures, err)
 				continue
+			}
+			if en.Queue != nil && en.Queue.Tunnel && en.Queue.Handle == "0:" {
+				en.recordUndoMTU = func(mtu uint64) error {
+					en.Stage, en.UndoMTU = "restoring-default", mtu
+					return s.Record(id, en)
+				}
 			}
 			err := s.Runtime.Execute(ctx, en, Undo)
 			en.Stage = "reverted"

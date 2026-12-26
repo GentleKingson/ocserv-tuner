@@ -32,7 +32,7 @@ func CheckTopology(a, b NetworkState) error {
 	return nil
 }
 func conditionsPassed(passed []string) bool {
-	for _, name := range []string{"low", "normal", "regional", "long", "weak", "severe", "asymmetric", "CPU"} {
+	for _, name := range []string{"low", "normal", "regional", "long", "weak", "severe", "asymmetric", "CPU", "TUN-FQ-RESTORE"} {
 		if !slices.Contains(passed, name) {
 			return false
 		}

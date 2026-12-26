@@ -24,7 +24,7 @@ func TestDuringTunnel(t *testing.T) {
 }
 
 func TestConditions(t *testing.T) {
-	evidence := []string{"low", "normal", "regional", "long", "weak", "severe", "asymmetric", "CPU"}
+	evidence := []string{"low", "normal", "regional", "long", "weak", "severe", "asymmetric", "CPU", "TUN-FQ-RESTORE"}
 	if !conditionsPassed(evidence) {
 		t.Fatal("complete matrix rejected")
 	}

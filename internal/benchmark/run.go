@@ -78,14 +78,23 @@ func (s *Session) Run(ctx context.Context, device, outer string, count int) (Sum
 }
 func (s *Session) Finish(summary Summary) error {
 	s.control.SetDeadline(s.budget.until)
-	if s.legacy.Load() {
+	legacy := s.legacy.Load()
+	if legacy || !s.extended {
 		summary.Samples = slices.Clone(summary.Samples)
-		summary.Server.UDPOverflows, summary.Server.Timeouts = nil, nil
+		summary.Server.TCPOut, summary.Server.UDPIn = nil, nil
+		if legacy {
+			summary.Server.UDPOverflows, summary.Server.Timeouts = nil, nil
+		}
 		for i := range summary.Samples {
 			v := &summary.Samples[i]
-			v.Client.UDPOverflows, v.Client.Timeouts = nil, nil
-			v.Short = false
+			v.Client.TCPOut, v.Client.UDPIn = nil, nil
+			v.Fairness = 0
+			v.StartupBytes = nil
 			v.Server = Resources{}
+			if legacy {
+				v.Client.UDPOverflows, v.Client.Timeouts = nil, nil
+				v.Short = false
+			}
 		}
 	}
 	data, e := json.Marshal(summary)

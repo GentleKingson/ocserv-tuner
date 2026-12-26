@@ -20,9 +20,11 @@ type Round struct {
 	Controlled, Keepalive                         bool
 }
 type Sample struct {
-	Sustained               bool   `json:",omitempty"`
-	Short                   bool   `json:",omitempty"`
-	WindowBytes             uint64 `json:",omitempty"`
+	Sustained               bool    `json:",omitempty"`
+	Short                   bool    `json:",omitempty"`
+	Fairness                float64 `json:",omitempty"`
+	StartupBytes            *uint64 `json:",omitempty"`
+	WindowBytes             uint64  `json:",omitempty"`
 	Round                   Round
 	Bytes                   uint64
 	Duration, Warmup        time.Duration
@@ -127,7 +129,7 @@ func send(ctx context.Context, c net.Conn, n, rate, flows uint64) error {
 	}
 	return nil
 }
-func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, ready chan<- error, received func(), epoch *time.Time, window *uint64) (uint64, time.Duration, error) {
+func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, ready chan<- error, received func(), epoch *time.Time, window *streamBytes) (uint64, time.Duration, error) {
 	elapsed := stopwatch()
 	conn, e := dialTLS(ctx, s.address, s.device, s.config)
 	if e != nil {
@@ -163,11 +165,11 @@ func (s *Session) stream(ctx context.Context, f frame, start <-chan struct{}, re
 		return 0, warm, ctx.Err()
 	}
 	if f.Sustained {
-		ack, err := s.streamWindow(ctx, conn, f, *epoch)
+		ack, err := s.streamWindow(ctx, conn, f, *epoch, &window.startup)
 		if err != nil {
 			return 0, warm, err
 		}
-		*window = ack.WindowBytes
+		window.measured = ack.WindowBytes
 		return ack.Bytes, warm, nil
 	}
 	if f.Direction == "download" {
@@ -267,7 +269,7 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 	// the final download confirmation round trip from measured goodput.
 	var elapsed func() time.Duration
 	var epoch time.Time
-	windows := make([]uint64, count)
+	windows := make([]streamBytes, count)
 	durations := make([]time.Duration, count)
 	for i := range count {
 		direction := r.Direction
@@ -338,13 +340,40 @@ func (s *Session) Measure(parent context.Context, r Round) (Sample, error) {
 			return sample, res.err
 		}
 	}
+	var sum, squares [2]float64
+	if sample.Sustained && r.Direction == "download" {
+		sample.StartupBytes = new(uint64)
+	}
 	for i, res := range results {
-		sample.WindowBytes += windows[i]
+		sample.WindowBytes += windows[i].measured
+		if sample.StartupBytes != nil {
+			*sample.StartupBytes += windows[i].startup
+		}
 		if res.err != nil {
 			return sample, res.err
 		}
+		var rate float64
+		if sample.Sustained {
+			rate = Goodput(windows[i].measured, windowTime)
+		} else {
+			rate = Goodput(res.n, durations[i])
+		}
+		// Do not compare upload and download on an asymmetric link.
+		d := i % (count / r.Flows)
+		sum[d] += rate
+		squares[d] += rate * rate
 		sample.Bytes += res.n
 		sample.Warmup = max(sample.Warmup, res.warm)
+	}
+	if r.Flows > 1 {
+		sample.Fairness = 1
+		for d := range count / r.Flows {
+			if squares[d] == 0 {
+				sample.Fairness = 0
+				break
+			}
+			sample.Fairness = min(sample.Fairness, sum[d]*sum[d]/(float64(r.Flows)*squares[d]))
+		}
 	}
 	after, e := system.TransportRoute(ctx, protocol, ap)
 	if e != nil || !path.SameRoute(after) {
@@ -371,6 +400,13 @@ func (s *Session) Echo(ctx context.Context, count int, interval time.Duration) (
 func echoFits(left, interval, last time.Duration) bool { return left > interval+last }
 func (s *Session) echoUntil(ctx context.Context, count int, interval time.Duration, until time.Time) (Latency, error) {
 	var times []time.Duration
+	deadline := s.budget.until
+	if limit, ok := ctx.Deadline(); ok {
+		deadline = minTime(deadline, limit)
+	}
+	// A timed-out reply cannot be skipped on this ordered control stream.
+	stop := context.AfterFunc(ctx, func() { s.control.SetDeadline(time.Now()) })
+	defer stop()
 	for i := range count {
 		if i > 0 {
 			if !echoFits(time.Until(until), interval, times[i-1]) {
@@ -380,9 +416,12 @@ func (s *Session) echoUntil(ctx context.Context, count int, interval time.Durati
 				return Statistics(times, i), e
 			}
 		}
-		seq := s.pings.Add(1)
 		begin := time.Now()
-		s.control.SetDeadline(minTime(s.budget.until, begin.Add(3*time.Second)))
+		s.control.SetDeadline(minTime(deadline, begin.Add(12*time.Second)))
+		if err := ctx.Err(); err != nil {
+			return Statistics(times, i), err
+		}
+		seq := s.pings.Add(1)
 		if e := writeFrame(s.control, frame{Kind: "ping", ID: s.cred.ID, Seq: seq}); e != nil {
 			return Statistics(times, i+1), e
 		}

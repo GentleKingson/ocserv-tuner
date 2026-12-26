@@ -83,6 +83,15 @@ func markdown(c benchmark.Comparison) string {
 	if c.Trial != "" {
 		fmt.Fprintf(&report, "\nTunnel trial: %s\n", c.Trial)
 	}
+	if c.QueueTarget != "" {
+		fmt.Fprintf(&report, "\nQueue target: %s\n", c.QueueTarget)
+	}
+	percent := func(rate float64) string {
+		if rate < 0 {
+			return "unknown"
+		}
+		return fmt.Sprintf("%.3f%%", rate*100)
+	}
 	counter := func(value *uint64) string {
 		if value == nil {
 			return "unknown"
@@ -98,13 +107,17 @@ func markdown(c benchmark.Comparison) string {
 		for _, sample := range phase.samples {
 			if sample.Short || sample.Sustained {
 				if windows.Len() == 0 {
-					windows.WriteString("\n## TCP measurements\n\n| Phase | Round | Direction | Flows | Mode | Received bytes | Measured bytes | Measured time |\n|---|---:|---|---:|---|---:|---:|---:|\n")
+					windows.WriteString("\n## TCP measurements\n\n| Phase | Round | Direction | Flows | Mode | Received bytes | First second (Mbps) | Measured bytes | Measured time |\n|---|---:|---|---:|---|---:|---:|---:|---:|\n")
 				}
 				mode, measured := "short", sample.Bytes
 				if sample.Sustained {
 					mode, measured = "sustained", sample.WindowBytes
 				}
-				fmt.Fprintf(&windows, "| %s | %d | %s | %d | %s | %d | %d | %s |\n", phase.name, sample.Round.Number, sample.Round.Direction, sample.Round.Flows, mode, sample.Bytes, measured, sample.Duration)
+				startup := "unknown"
+				if sample.StartupBytes != nil {
+					startup = fmt.Sprintf("%.3f", float64(*sample.StartupBytes)*8/1e6)
+				}
+				fmt.Fprintf(&windows, "| %s | %d | %s | %d | %s | %d | %s | %d | %s |\n", phase.name, sample.Round.Number, sample.Round.Direction, sample.Round.Flows, mode, sample.Bytes, startup, measured, sample.Duration)
 			}
 			if sample.Round.Direction != "download" {
 				continue
@@ -115,8 +128,8 @@ func markdown(c benchmark.Comparison) string {
 
 Each row uses Linux network namespace deltas from one download. Client UDP receive overflows and server TCP retransmissions or timeouts in the same window indicate correlation only. Other traffic can contribute. Missing or reset counters are unknown.
 
-| Phase | Round | Flows | Client Udp.RcvbufErrors | Server Tcp.RetransSegs | Server TcpExt.TCPTimeouts | Pressure |
-|---|---:|---:|---:|---:|---:|---|
+| Phase | Round | Flows | Client Udp.RcvbufErrors | Server Tcp.RetransSegs | Server TcpExt.TCPTimeouts | Pressure | Retransmission | Overflow | Jain | Extra P50 (ms) |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
 `)
 				header = true
 			}
@@ -127,7 +140,15 @@ Each row uses Linux network namespace deltas from one download. Client UDP recei
 			} else if sample.Status == "complete" && udp != nil && (*udp == 0 || retrans != nil && timeouts != nil) {
 				pressure = "no"
 			}
-			fmt.Fprintf(&report, "| %s | %d | %d | %s | %s | %s | %s |\n", phase.name, sample.Round.Number, sample.Round.Flows, counter(udp), counter(retrans), counter(timeouts), pressure)
+			r, o := sample.DownloadRates()
+			fairness, load := "unknown", "unknown"
+			if sample.Fairness > 0 {
+				fairness = fmt.Sprintf("%.3f", sample.Fairness)
+			}
+			if sample.Loaded.Count > 0 && sample.RTT.Count > 0 {
+				load = fmt.Sprintf("%.2f", sample.Loaded.P50-sample.RTT.P50)
+			}
+			fmt.Fprintf(&report, "| %s | %d | %d | %s | %s | %s | %s | %s | %s | %s | %s |\n", phase.name, sample.Round.Number, sample.Round.Flows, counter(udp), counter(retrans), counter(timeouts), pressure, percent(r), percent(o), fairness, load)
 		}
 	}
 	return report.String() + windows.String()

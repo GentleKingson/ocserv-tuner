@@ -64,10 +64,13 @@ func Rebuild(q QueueImage) ([][]string, error) {
 	}
 	if q.Tunnel {
 		if q.Handle == "0:" && q.Kind == "fq_codel" {
-			if quantum := q.Options["quantum"]; quantum != q.MTU || q.MTU == 0 {
-				return nil, fmt.Errorf("%s: cannot restore default fq_codel quantum %d with current MTU %d; retry only when quantum matches MTU", q.Device, quantum, q.MTU)
+			// A TUN can acquire its implicit root at the initial 1500-byte
+			// MTU before ocserv negotiates the session MTU.
+			quantum := q.Options["quantum"]
+			if q.MTU == 0 || q.MTU > 65535 || quantum != q.MTU && quantum != 1500 {
+				return nil, fmt.Errorf("%s: cannot restore default fq_codel quantum %d with current MTU %d", q.Device, quantum, q.MTU)
 			}
-			if !maps.Equal(q.Options, defaultCodel(q.MTU)) {
+			if !maps.Equal(q.Options, defaultCodel(quantum)) {
 				return nil, fmt.Errorf("unsupported default fq_codel options")
 			}
 			// Deleting the trial root restores the kernel default, including its zero handle.
@@ -125,6 +128,12 @@ func ReadQueue(ctx context.Context, run system.Command, dev string) (QueueImage,
 }
 
 func ReadQueueAt(ctx context.Context, run system.Command, dev, root string) (QueueImage, error) {
+	return ReadQueueForUndoAt(ctx, run, dev, root, 0, 0)
+}
+
+// ReadQueueForUndoAt also recognizes an implicit root at a journaled quantum
+// after another MTU negotiation. Keep the actual link MTU in the result.
+func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root string, original, undoMTU uint64) (QueueImage, error) {
 	var q QueueImage
 	if dev == "" || dev == "." || dev == ".." || strings.Contains(dev, "/") {
 		return q, fmt.Errorf("invalid device")
@@ -193,6 +202,10 @@ func ReadQueueAt(ctx context.Context, run system.Command, dev, root string) (Que
 	q.Options = map[string]uint64{}
 	for k, b := range rows[0].Options {
 		if q.Tunnel && q.Kind == "fq" {
+			// Some tc JSON keys include a trailing display space.
+			if k == "priomap" || k == "weights" {
+				k += " "
+			}
 			if want, ok := fqDefaults[k]; ok {
 				var compact bytes.Buffer
 				if json.Compact(&compact, b) != nil || compact.String() != want {
@@ -220,7 +233,11 @@ func ReadQueueAt(ctx context.Context, run system.Command, dev, root string) (Que
 		}
 		q.Options[k] = n
 	}
-	_, e = Rebuild(q)
+	check := q
+	if quantum := q.Options["quantum"]; q.Tunnel && q.Handle == "0:" && q.Kind == "fq_codel" && quantum != 0 && (quantum == original || quantum == undoMTU) {
+		check.MTU = quantum
+	}
+	_, e = Rebuild(check)
 	if e == nil && q.Tunnel && q.Handle == "0:" {
 		e = checkDefaultCodel(root)
 	}

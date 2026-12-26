@@ -2,10 +2,49 @@ package benchmark
 
 import (
 	"context"
+	"encoding/binary"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
 )
+
+func TestUDPStageLoss(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	s := Session{udp: client, key: "test", challenge: "verified", Profile: Profile{Direction: "both", Rate: 1e7}, budget: NewBudget(240000)}
+	go func() {
+		buf := make([]byte, 1200)
+		for {
+			n, peer, err := server.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n != len(buf) || binary.BigEndian.Uint64(buf[32:]) == 20 {
+				continue
+			}
+			buf[40] = 6
+			sign(s.key, buf)
+			if _, err := server.WriteToUDP(buf, peer); err != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	x, err := s.datagrams(ctx, Round{Bytes: 240000, Rate: s.Profile.Rate})
+	if err != nil || x.Loss.Sent != 100 || x.Loss.Lost != 1 {
+		t.Fatal(x.Loss, err)
+	}
+}
 
 func TestReviewLoaded(t *testing.T) {
 	a := Sample{Status: "complete", Round: Round{Bytes: 10000, Direction: "both", Outer: "DTLS", Path: "B"}, Duration: time.Second, Bytes: 10000, BPS: 80000, Warmup: 1, RTT: Latency{Count: 100, P50: 5, P95: 7}, Loaded: Latency{Count: 20, P50: 25}}

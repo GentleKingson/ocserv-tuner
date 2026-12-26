@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -62,7 +63,7 @@ func (a Adapter) queue(ctx context.Context, op tuning.Operation, persistent bool
 			next.Options = maps.Clone(q.Options)
 			delete(next.Options, "maxrate")
 		} else {
-			next.Options = map[string]uint64{"limit": 10000, "flow_limit": 100, "quantum": 2 * q.MTU, "initial_quantum": 10 * q.MTU}
+			next.Options = map[string]uint64{"limit": 10000, "flow_limit": max(100, op.FlowLimit), "quantum": 2 * q.MTU, "initial_quantum": 10 * q.MTU}
 		}
 		if q.Handle == "0:" {
 			next.Handle = "7f01:"
@@ -89,6 +90,38 @@ func (a Adapter) queue(ctx context.Context, op tuning.Operation, persistent bool
 	return en, nil
 }
 
+// A failed lookup by name cannot distinguish disconnection from a rename.
+func (a Adapter) tunnelGone(ctx context.Context, en Entry) bool {
+	scope := en.Operation.Scope
+	bootID, err := system.Read(filepath.Join(a.Root, "proc/sys/kernel/random/boot_id"))
+	if err != nil || bootID == "" || bootID != scope.Host {
+		return false
+	}
+	ns, err := os.Readlink(filepath.Join(a.Root, "proc/self/ns/net"))
+	if err != nil || ns != scope.Namespace || scope.Index <= 0 || scope.Index != en.Queue.Index ||
+		scope.Identity != en.Queue.Identity || !strings.HasPrefix(scope.Identity, bootID+"/"+ns+"/") {
+		return false
+	}
+	raw, err := a.Run(ctx, "ip", "-j", "link", "show")
+	var links []struct {
+		Ifindex int
+		Ifname  string
+	}
+	if err != nil || json.Unmarshal(raw, &links) != nil {
+		return false
+	}
+	loopback := false
+	for _, link := range links {
+		if link.Ifindex <= 0 || link.Ifname == "" || link.Ifindex == scope.Index {
+			return false
+		}
+		if link.Ifname == "lo" {
+			loopback = true
+		}
+	}
+	return loopback
+}
+
 func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error {
 	if en.Queue == nil || en.Desired == nil {
 		return ErrIntegrity
@@ -105,16 +138,40 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 			return nil
 		}
 	}
-	q, e := network.ReadQueueAt(ctx, a.Run, en.Queue.Device, a.Root)
+	implicit := en.Queue.Kind == "fq_codel" && en.Queue.Handle == "0:" && en.Desired.Handle == "7f01:"
+	var originalQuantum, undoMTU uint64
+	if phase == Undo && en.Queue.Tunnel && implicit {
+		originalQuantum, undoMTU = en.Queue.Options["quantum"], en.UndoMTU
+	}
+	q, e := network.ReadQueueForUndoAt(ctx, a.Run, en.Queue.Device, a.Root, originalQuantum, undoMTU)
 	if e != nil {
 		return e
 	}
-	// Explicit fq restores both quanta from the journal. Unlike an implicit
-	// root, its options do not depend on the newly negotiated TUN MTU.
-	if phase == Undo && en.Queue.Tunnel && en.Queue.Kind == "fq" && en.Desired.Kind == "fq" &&
-		en.Queue.Handle != "" && en.Queue.Handle != "0:" && en.Queue.Handle == en.Desired.Handle {
+	// Only Undo may follow a renegotiated MTU. The installed fq must
+	// still match the journal, including both explicitly set quanta.
+	explicit := en.Queue.Kind == "fq" && en.Queue.Handle != "" && en.Queue.Handle != "0:" && en.Queue.Handle == en.Desired.Handle
+	if phase == Undo && en.Queue.Tunnel && en.Desired.Kind == "fq" && (explicit || implicit) {
 		original, desired := *en.Queue, *en.Desired
 		original.MTU, desired.MTU = q.MTU, q.MTU
+		if implicit {
+			if _, err := network.Rebuild(*en.Queue); err != nil {
+				return err
+			}
+			// A failed Trial may have left the original root untouched.
+			if q.Equal(original) {
+				return nil
+			}
+			// Deleting fq recreates the implicit root at today's MTU.
+			// This also matches a completed delete whose ACK was lost.
+			original.Options = maps.Clone(original.Options)
+			if undoMTU != 0 {
+				original.Options["quantum"] = undoMTU
+				if q.Equal(original) {
+					return nil
+				}
+			}
+			original.Options["quantum"] = q.MTU
+		}
 		en.Queue, en.Desired = &original, &desired
 	}
 	if !q.SameDevice(*en.Queue) {
@@ -128,7 +185,7 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 		writeCtx := ctx
 		var check func() error
 		if intent := en.fqTrial; intent != nil {
-			if !q.Tunnel {
+			if !q.Tunnel || q.MTU != intent.Baseline.MTU {
 				return ErrDrift
 			}
 			// The netlink send must also respect expiry during the final
@@ -171,6 +228,11 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 		}
 		if !q.Equal(*en.Desired) {
 			return ErrDrift
+		}
+		if implicit && en.recordUndoMTU != nil {
+			if e = en.recordUndoMTU(q.MTU); e != nil {
+				return e
+			}
 		}
 		if e = a.sendQueue.SetQueueIfAt(ctx, a.Run, *en.Queue, &q, a.Root); e != nil {
 			return e

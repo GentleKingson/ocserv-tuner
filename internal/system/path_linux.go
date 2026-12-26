@@ -30,6 +30,12 @@ func ResourceSnapshot() Path {
 
 func observeResources(p *Path) {
 	if raw, err := Read("/proc/net/snmp"); err == nil {
+		if n, ok := procCounter(raw, "Tcp:", "OutSegs"); ok {
+			p.Metrics["tcp_out"] = Valid("Tcp.OutSegs", n)
+		}
+		if n, ok := procCounter(raw, "Udp:", "InDatagrams"); ok {
+			p.Metrics["udp_in"] = Valid("Udp.InDatagrams", n)
+		}
 		if n, ok := procCounter(raw, "Udp:", "RcvbufErrors"); ok {
 			p.Metrics["udp_overflows"] = Valid("Udp.RcvbufErrors", n)
 		}

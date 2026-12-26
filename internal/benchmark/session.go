@@ -23,6 +23,8 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
 
+const setupTimeout = 12 * time.Second
+
 type credential struct {
 	ID, Token, Pin string
 	Cert           []byte
@@ -32,6 +34,7 @@ type TunnelProbe func(context.Context, netip.Addr) (TunnelPath, error)
 
 type Session struct {
 	tunnel     TunnelProbe
+	extended   bool
 	legacy     atomic.Bool
 	exhausted  atomic.Bool
 	device     string
@@ -154,7 +157,7 @@ func (s *Session) serve() {
 			defer c.Close()
 			stop := context.AfterFunc(s.ctx, func() { c.Close() })
 			defer stop()
-			c.SetDeadline(time.Now().Add(5 * time.Second))
+			c.SetDeadline(time.Now().Add(setupTimeout))
 			f, e := readFrame(c)
 			if e != nil || f.ID != s.cred.ID {
 				return
@@ -167,7 +170,9 @@ func (s *Session) serve() {
 				s.peer = peer
 				s.challenge = rand.Text()
 				s.budget.until = time.Now().Add(s.Profile.Duration)
-				reply := frame{Kind: "ready", ID: f.ID, Token: s.key, Profile: s.Profile}
+				// Ready previously left Seq zero. Advertise extended summary
+				// support without adding fields to strict v1 frames.
+				reply := frame{Kind: "ready", Seq: 1, ID: f.ID, Token: s.key, Profile: s.Profile}
 				s.mu.Unlock()
 				defer s.cancel()
 				timer := time.AfterFunc(s.Profile.Duration, s.cancel)
@@ -264,7 +269,7 @@ func dialTLS(ctx context.Context, addr, device string, cfg *tls.Config) (net.Con
 	if e != nil {
 		return nil, e
 	}
-	child, cancel := context.WithTimeout(ctx, 5*time.Second)
+	child, cancel := context.WithTimeout(ctx, setupTimeout)
 	defer cancel()
 	c, e := p.Dial(child, "tcp", addr, device)
 	if e != nil {
@@ -297,7 +302,7 @@ func PairOn(ctx context.Context, addr string, raw []byte, device string) (*Sessi
 	if e != nil {
 		return nil, e
 	}
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	conn.SetDeadline(time.Now().Add(setupTimeout))
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	if e = writeFrame(conn, frame{Kind: "pair", ID: cr.ID, Token: cr.Token}); e != nil {
@@ -317,6 +322,7 @@ func PairOn(ctx context.Context, addr string, raw []byte, device string) (*Sessi
 	deadline, _ := child.Deadline()
 	conn.SetDeadline(deadline)
 	s := &Session{ctx: child, cancel: cancel, device: device, address: addr, control: conn, config: cfg, key: f.Token, cred: credential{ID: f.ID}, Profile: f.Profile, budget: NewBudget(f.Profile.Bytes), closed: make(chan struct{})}
+	s.extended = f.Seq == 1
 	s.budget.until = deadline
 	go func() { <-child.Done(); conn.Close(); close(s.closed) }()
 	return s, nil

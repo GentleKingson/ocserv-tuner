@@ -88,7 +88,7 @@ func TestFQAutoMatchedRound(t *testing.T) {
 	one := uint64(1)
 	q := network.QueueImage{Device: "vpns0", Index: 9, Identity: "boot/net/99", Tunnel: true}
 	tunnel := &benchmark.TunnelPath{Device: q.Device, Index: q.Index, Identity: q.Identity, Source: "10.78.0.1", Peer: "10.78.0.2", Collected: time.Now()}
-	first := benchmark.Sample{Status: "complete", RTT: benchmark.Latency{Count: 5, P50: 80}, Round: benchmark.Round{Number: 1, Flows: 4, Direction: "download", Device: "tun0", Target: tunnel.Source, Duration: time.Minute, Path: "B", Outer: "DTLS"}, Client: benchmark.Resources{UDPOverflows: &one}}
+	first := benchmark.Sample{Status: "complete", Duration: 4 * time.Second, BPS: 36000000, RTT: benchmark.Latency{Count: 20, P50: 80}, Loaded: benchmark.Latency{Count: 14, P50: 140}, Round: benchmark.Round{Number: 1, Flows: 4, Direction: "download", Device: "tun0", Target: tunnel.Source, Duration: time.Minute, Path: "B", Outer: "DTLS"}, Client: benchmark.Resources{UDPOverflows: &one}}
 	second := first
 	second.Round.Number = 2
 	second.Client.UDPOverflows = nil
@@ -100,7 +100,7 @@ func TestFQAutoMatchedRound(t *testing.T) {
 		}
 		return []byte(`[{"dev":"vpns0"}]`), nil
 	}
-	if b := downloadEvidence(t.Context(), run, s, q, 4); b.Pressure || b.RTT != 80*time.Millisecond {
+	if b := downloadEvidence(t.Context(), run, s, q, 4); b.Pressure || b.RTT != 80*time.Millisecond || !b.PersistentPressure() || b.LoadedMS != 60 {
 		t.Fatal(b)
 	}
 	s.Samples[1].Client.UDPOverflows = &one
@@ -111,9 +111,25 @@ func TestFQAutoMatchedRound(t *testing.T) {
 		t.Fatal(b)
 	}
 	s.Samples[1].Server.Retrans = nil
+	s.Samples[1].Loaded.P50 = 82
 	s.Samples[0].Server.Retrans = &one
-	if b := downloadEvidence(t.Context(), run, s, q, 4); b.Pressure {
+	if b := downloadEvidence(t.Context(), run, s, q, 4); b.Pressure || b.PersistentPressure() {
 		t.Fatal("older round overrode clean final round")
+	}
+	out, retrans := uint64(1000), uint64(5)
+	for i := range s.Samples {
+		s.Samples[i].Sustained = true
+		s.Samples[i].Client.UDPOverflows = nil
+		s.Samples[i].Server = benchmark.Resources{TCPOut: &out, Retrans: &retrans}
+	}
+	if b := downloadEvidence(t.Context(), run, s, q, 4); b.RetransRounds != 2 || b.Pressure {
+		t.Fatal(b)
+	}
+	clean := s.Samples[1]
+	clean.Round.Number, clean.Server.Retrans = 3, &one
+	s.Samples = append([]benchmark.Sample{clean}, s.Samples...)
+	if b := downloadEvidence(t.Context(), run, s, q, 4); b.RetransRounds != 0 {
+		t.Fatal("clean final round must supersede earlier retransmissions")
 	}
 	s.Tunnel = nil
 	if b := downloadEvidence(t.Context(), run, s, q, 4); b.Pressure {

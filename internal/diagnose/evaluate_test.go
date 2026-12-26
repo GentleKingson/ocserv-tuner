@@ -1,6 +1,7 @@
 package diagnose
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -35,7 +36,8 @@ func TestAttributedDrops(t *testing.T) {
 		t.Error("drops from another instance")
 	}
 	s.Instances[0].Connections[0].PID = 1
-	if !has(s, "UDP-001", "confirmed") {
+	s.Deltas["Udp.InDatagrams"] = value(990)
+	if !has(s, "UDP-001", "confirmed") || !slices.Contains(Evaluate(s)[0].Evidence, "namespace_udp_overflow=1.00%") {
 		t.Fatal(Evaluate(s))
 	}
 	s.Deltas["worker.1.busy_pct"] = value(99)

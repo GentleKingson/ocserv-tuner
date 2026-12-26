@@ -259,7 +259,11 @@ func restoreFile(en Entry) error {
 func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 	op := en.Operation
 	if op.Kind == "qdisc" && !en.Persistent {
-		return a.executeQueue(ctx, en, phase)
+		err := a.executeQueue(ctx, en, phase)
+		if err != nil && phase == Undo && en.Queue != nil && en.Queue.Tunnel && a.tunnelGone(ctx, en) {
+			return nil
+		}
+		return err
 	}
 	if op.Kind == "sysctl" && !en.Persistent {
 		if phase == Verify && en.Image != nil {

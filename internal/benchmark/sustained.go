@@ -15,7 +15,7 @@ const (
 	transferTime = warmupTime + windowTime
 	// Allow data already queued in TCP and the final receipts to drain,
 	// without letting a stalled peer consume the entire session.
-	drainTime = 3 * time.Second
+	drainTime = 12 * time.Second
 )
 
 var errSustainedBudget = errors.New("sustained TCP budget insufficient for 1s warmup and 4s window")
@@ -31,6 +31,12 @@ func (s *Session) reportBudgetFailure() error {
 }
 
 func (v Sample) validTCP() bool {
+	if v.StartupBytes != nil && (!v.Sustained || v.Round.Direction != "download" || v.WindowBytes > v.Bytes || *v.StartupBytes > v.Bytes-v.WindowBytes) {
+		return false
+	}
+	if v.Fairness < 0 || v.Fairness > 1 || v.Fairness != 0 && v.Round.Flows < 2 {
+		return false
+	}
 	if !v.Sustained {
 		return v.WindowBytes == 0 && v.Warmup > 0 && v.Bytes == v.Round.Bytes
 	}
@@ -77,7 +83,9 @@ func sendWindow(ctx context.Context, c net.Conn, f frame, rate uint64, start tim
 	return n, err
 }
 
-func receiveWindow(c net.Conn, f frame, start time.Time) (frame, error) {
+type streamBytes struct{ startup, measured uint64 }
+
+func receiveWindow(c net.Conn, f frame, start time.Time, startup *uint64) (frame, error) {
 	ack := frame{Kind: "received", Seq: f.Seq, Sustained: true}
 	buf := make([]byte, blockSize)
 	for {
@@ -98,7 +106,9 @@ func receiveWindow(c net.Conn, f frame, start time.Time) (frame, error) {
 			n, err := c.Read(buf[:left])
 			elapsed := time.Since(start)
 			ack.Bytes += uint64(n)
-			if elapsed >= warmupTime && elapsed < transferTime {
+			if elapsed < warmupTime {
+				*startup += uint64(n)
+			} else if elapsed < transferTime {
 				ack.WindowBytes += uint64(n)
 			}
 			left -= uint64(n)
@@ -149,7 +159,7 @@ func (s *Session) handleWindow(c net.Conn, f frame, group *traffic) {
 			return
 		}
 		var err error
-		ack, err = receiveWindow(c, f, start)
+		ack, err = receiveWindow(c, f, start, new(uint64))
 		if err != nil {
 			return
 		}
@@ -163,7 +173,7 @@ func (s *Session) handleWindow(c net.Conn, f frame, group *traffic) {
 	writeFrame(c, ack)
 }
 
-func (s *Session) streamWindow(ctx context.Context, c net.Conn, f frame, start time.Time) (frame, error) {
+func (s *Session) streamWindow(ctx context.Context, c net.Conn, f frame, start time.Time, startup *uint64) (frame, error) {
 	deadline, _ := ctx.Deadline()
 	if err := c.SetDeadline(minTime(deadline, start.Add(transferTime+drainTime))); err != nil {
 		return frame{}, err
@@ -172,7 +182,7 @@ func (s *Session) streamWindow(ctx context.Context, c net.Conn, f frame, start t
 		return frame{}, err
 	}
 	if f.Direction == "download" {
-		ack, err := receiveWindow(c, f, start)
+		ack, err := receiveWindow(c, f, start, startup)
 		if err != nil {
 			return frame{}, err
 		}

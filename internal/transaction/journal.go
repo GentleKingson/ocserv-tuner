@@ -12,6 +12,8 @@ import (
 
 type Entry struct {
 	fqTrial        *tuning.Intent // live evidence only, never required for recovery
+	recordUndoMTU  func(uint64) error
+	UndoMTU        uint64 `json:",omitempty"`
 	Remove         bool
 	Queue, Desired *network.QueueImage
 	Path           string

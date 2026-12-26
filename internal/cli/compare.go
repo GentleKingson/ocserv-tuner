@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"time"
 )
 
 type measureFunc func(context.Context, benchmark.Profile) (benchmark.Summary, error)
@@ -61,7 +62,9 @@ func pairedTrial(ctx context.Context, s *transaction.Store, profile benchmark.Pr
 		return result, e
 	}
 	var after benchmark.Summary
-	opts.Verification = profile.Duration
+	// The transfer budget starts only after the second client pairs.
+	opts.Verification = profile.Duration + 30*time.Second
+	revert := errors.New("no verified performance improvement")
 	opts.Verify = func(ctx context.Context) error {
 		var err error
 		after, err = measure(ctx, parts[1])
@@ -71,17 +74,27 @@ func pairedTrial(ctx context.Context, s *transaction.Store, profile benchmark.Pr
 		if !after.Complete {
 			return fmt.Errorf("incomplete retest")
 		}
+		result = benchmark.Compare(before, after, string(p.Mode))
+		if !opts.Temporary && result.Verdict != "Improved" {
+			return revert
+		}
 		return nil
 	}
 	id, e := s.Apply(ctx, p, opts)
-	result = benchmark.Compare(before, after, string(p.Mode))
+	if result.Verdict == "" {
+		result = benchmark.Compare(before, after, string(p.Mode))
+	}
 	if p.Intent.Set["qdisc"] == "fq-auto" {
 		result.Trial = "fq-auto"
+		result.QueueTarget = p.Operations[0].Target
 	} else if p.Intent.TunnelIdentity != "" {
 		result.Trial = "manual"
 	}
 	result.ID = string(transaction.NewID("bench"))
 	result.Transaction = string(id)
+	if errors.Is(e, revert) && errors.Is(e, transaction.ErrReverted) && !errors.Is(e, transaction.ErrPartial) {
+		return result, nil
+	}
 	if e != nil {
 		return result, e
 	}
@@ -196,8 +209,10 @@ func (o benchOptions) integrate(ctx context.Context, pf planFlags, co CollectOpt
 	if e != nil {
 		return env, e
 	}
-	if !opts.Temporary {
+	if !opts.Temporary && c.Verdict == "Improved" {
 		env.Status = "pending"
+	} else if c.Transaction != "" {
+		env.Status = "rolled_back"
 	}
 	return env, SaveBenchmark(o.root, c)
 }

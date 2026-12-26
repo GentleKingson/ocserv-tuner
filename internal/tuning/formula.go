@@ -75,12 +75,12 @@ func Packets(bps uint64, mtu int, mode Mode) (int, error) {
 	return int(min(s.maxPackets, max(n, s.minPackets))), nil
 }
 
-// FQRate reserves 10% headroom and rounds down to whole bytes per second.
+// FQRate divides the chosen aggregate budget into whole bytes per second.
 func FQRate(capacity, flows uint64) (uint64, error) {
 	if flows == 0 {
 		return 0, errRange
 	}
-	rate := (capacity/10*9 + capacity%10*9/10) / flows &^ 7
+	rate := capacity / flows &^ 7
 	if rate == 0 || rate >= 34359738360 {
 		return 0, errRange
 	}
