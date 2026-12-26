@@ -1,6 +1,6 @@
 # ocserv-tuner
 
-[中文](README.md)
+[中文](README.md) · [v0.1.0 release notes (Chinese)](docs/v0.1.0.md) · [Apache-2.0 license](LICENSE)
 
 Inspect ocserv and Linux networking, preview tuning changes, and compare VPN measurements. The server targets Debian 12/13 and Ubuntu 22.04/24.04/26.04 on x64. Clients target Linux and Windows x64 and macOS x64 and ARM64.
 
