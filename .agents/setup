@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo 'Checking build and network tools'
+missing=()
+for package in ca-certificates curl jq make gcc libc6-dev iproute2 procps iputils-ping openssl; do
+    if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) != installed ]]; then
+        missing+=("$package")
+    fi
+done
+if ((${#missing[@]})); then
+    time sudo -n apt-get update
+    time sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+fi
+
+version=$(awk '$1 == "go" {print $2}' go.mod)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+root="$HOME/.local/go$version"
+if [[ ! -x $root/bin/go || ! -x $root/bin/gofmt ]]; then
+    echo "Installing Go $version"
+    mkdir -p "$HOME/.local"
+    tmp=$(mktemp -d "$HOME/.local/go-install.XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    archive="go$version.linux-$(dpkg --print-architecture).tar.gz"
+    sha=$(curl -fsSL --compressed --max-time 20 'https://go.dev/dl/?mode=json&include=all' |
+        jq -er --arg file "$archive" '.[] | .files[] | select(.filename == $file) | .sha256')
+    time curl -fsSL --compressed --max-time 90 "https://dl.google.com/go/$archive" -o "$tmp/$archive"
+    printf '%s  %s\n' "$sha" "$tmp/$archive" | sha256sum -c -
+    time tar -xzf "$tmp/$archive" -C "$tmp"
+    mv -T "$tmp/go" "$root"
+fi
+
+.agents/resume
+echo 'Preparing Go module and build cache'
+time "$root/bin/go" mod download
+time "$root/bin/go" build ./...

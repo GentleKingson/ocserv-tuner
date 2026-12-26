@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Keep the pinned toolchain and Debian's sbin tools visible to non-login processes.
+bin="$HOME/.local/bin"
+mkdir -p "$bin"
+version=$(awk '$1 == "go" {print $2}' go.mod)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+for tool in "$HOME/.local/go$version/bin/"{go,gofmt} /usr/sbin/{tc,sysctl}; do
+    link="$bin/${tool##*/}"
+    if [[ ! -x $tool ]]; then
+        echo "Missing $tool; run .agents/setup" >&2
+        exit 1
+    fi
+    if [[ $link -ef $tool ]]; then
+        continue
+    fi
+    if [[ -L $link && $(readlink "$link") == "$HOME/.local/go"*/bin/"${tool##*/}" ]]; then
+        ln -sfnT "$tool" "$link"
+    else
+        ln -sT "$tool" "$link"
+    fi
+done
