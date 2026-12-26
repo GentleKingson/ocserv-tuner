@@ -41,6 +41,10 @@ case $1 in
         tool=./ocserv-tuner
         "$tool" install --source apt --yes --json
         test "$(systemctl is-active ocserv)" = inactive
+        # Expose diagnostics only in this disposable guest with synthetic data.
+        if ! ocserv --test-config --config "$conf"; then
+            echo "Distribution configuration already invalid before migration" >&2
+        fi
         echo '# retained by migration' >>"$conf"
         sha256sum "$conf" >original
         cat >/run/systemd/system/ocserv-other.service <<'UNIT'
@@ -57,7 +61,11 @@ UNIT
         systemctl stop ocserv-other.service
         rm /run/systemd/system/ocserv-other.service
         systemctl daemon-reload
-        "$tool" migrate --to ocserv-pkg --version 1.6.0 --yes --allow-restart --allow-dependencies --json
+        "$tool" migrate --to ocserv-pkg --version 1.6.0 --yes --allow-restart --allow-dependencies --json || {
+            rc=$?
+            ocserv --test-config --config "$conf" || echo "Target configuration rejected" >&2
+            exit "$rc"
+        }
         sha256sum -c original
         "$tool" upgrade --version "$2" --allow-restart --yes --json
         sha256sum -c original
