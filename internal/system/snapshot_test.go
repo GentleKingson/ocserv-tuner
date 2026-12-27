@@ -88,6 +88,22 @@ func TestNamespaceRoot(t *testing.T) {
 	}
 }
 
+func TestSystemctlDeadline(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\nsleep 3.2\necho done\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	if out, err := Exec(t.Context(), "systemctl", "mask", "ocserv.service"); err != nil || string(out) != "done\n" {
+		t.Fatal(string(out), err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := Exec(ctx, "systemctl", "unmask", "ocserv.service"); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "systemctl unmask") {
+		t.Fatal(err)
+	}
+}
+
 func TestCommandDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()

@@ -13,6 +13,15 @@ import (
 
 func Exec(ctx context.Context, name string, args ...string) ([]byte, error) {
 	limit := 3 * time.Second
+	label := name
+	if name == "systemctl" && len(args) > 0 {
+		label += " " + args[0]
+		// Unit changes can wait for a manager reload or a service job.
+		switch args[0] {
+		case "mask", "unmask", "enable", "disable", "daemon-reload", "start", "stop", "reload", "restart":
+			limit = 90 * time.Second
+		}
+	}
 	if name == "iperf3" {
 		if until, ok := ctx.Deadline(); ok {
 			limit = min(time.Until(until), 30*time.Minute)
@@ -49,10 +58,10 @@ func Exec(ctx context.Context, name string, args ...string) ([]byte, error) {
 	}
 	err = cmd.Wait()
 	if readErr != nil || ctx.Err() != nil || cleanupErr != nil {
-		return nil, fmt.Errorf("%s: %w", name, errors.Join(ctx.Err(), readErr, cleanupErr))
+		return nil, fmt.Errorf("%s: %w", label, errors.Join(ctx.Err(), readErr, cleanupErr))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
+		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	return b, nil
 }
