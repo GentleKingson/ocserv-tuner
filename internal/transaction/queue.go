@@ -59,10 +59,13 @@ func (a Adapter) queue(ctx context.Context, op tuning.Operation, persistent bool
 	if q.Tunnel {
 		// Journal the exact root before tc runs, so Undo can also recover
 		// a completed write whose applied record was never flushed.
+		if q.Kind == "cake" || next.Kind == "cake" && q.Handle != "0:" {
+			return en, ErrAuthorization
+		}
 		if q.Kind == "fq" {
 			next.Options = maps.Clone(q.Options)
 			delete(next.Options, "maxrate")
-		} else {
+		} else if next.Kind == "fq" {
 			next.Options = map[string]uint64{"limit": 10000, "flow_limit": max(100, op.FlowLimit), "quantum": 2 * q.MTU, "initial_quantum": 10 * q.MTU}
 		}
 		if q.Handle == "0:" {
@@ -147,12 +150,15 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 	if e != nil {
 		return e
 	}
-	// Only Undo may follow a renegotiated MTU. The installed fq must
-	// still match the journal, including both explicitly set quanta.
+	// Only Undo may follow a renegotiated MTU. The installed trial root
+	// must still match the journal.
 	explicit := en.Queue.Kind == "fq" && en.Queue.Handle != "" && en.Queue.Handle != "0:" && en.Queue.Handle == en.Desired.Handle
-	if phase == Undo && en.Queue.Tunnel && en.Desired.Kind == "fq" && (explicit || implicit) {
+	if phase == Undo && en.Queue.Tunnel && (en.Desired.Kind == "fq" && (explicit || implicit) || en.Desired.Kind == "cake" && implicit) {
 		original, desired := *en.Queue, *en.Desired
 		original.MTU, desired.MTU = q.MTU, q.MTU
+		if desired.Kind == "cake" && en.PreviousRate != 0 && q.Options["bandwidth"] == en.PreviousRate {
+			desired.Options = map[string]uint64{"bandwidth": en.PreviousRate}
+		}
 		if implicit {
 			if _, err := network.Rebuild(*en.Queue); err != nil {
 				return err
@@ -161,7 +167,7 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 			if q.Equal(original) {
 				return nil
 			}
-			// Deleting fq recreates the implicit root at today's MTU.
+			// Deleting the trial root recreates the implicit root at today's MTU.
 			// This also matches a completed delete whose ACK was lost.
 			original.Options = maps.Clone(original.Options)
 			if undoMTU != 0 {
@@ -248,6 +254,54 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 		return ErrIntegrity
 	}
 	return nil
+}
+
+// AdjustCAKE changes only the rate of this transaction's verified trial root.
+// The journal always retains the original implicit root for crash recovery.
+func (s *Store) AdjustCAKE(ctx context.Context, id ID, rate uint64) error {
+	return s.exclusive(id, func() error {
+		if err := s.live(id, AwaitingConfirm); err != nil {
+			return err
+		}
+		p, err := s.Plan(id)
+		if err != nil {
+			return err
+		}
+		if p.Intent.AdaptiveFloor == 0 || rate < p.Intent.AdaptiveFloor || rate%8 != 0 || len(p.Operations) != 1 || rate > p.Intent.CAKECeiling() {
+			return ErrAuthorization
+		}
+		entries, err := s.Entries(id)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			return ErrIntegrity
+		}
+		en := entries[len(entries)-1]
+		if en.Stage != "verified" || en.Queue == nil || !en.Queue.Tunnel || en.Queue.Handle != "0:" || en.Desired == nil || en.Desired.Kind != "cake" || en.Operation.Identity() != p.Operations[0].Identity() {
+			return ErrIntegrity
+		}
+		if err := s.Runtime.Execute(ctx, en, Verify); err != nil {
+			return err
+		}
+		before := en.Desired
+		next := *before
+		next.Options = map[string]uint64{"bandwidth": rate}
+		en.Stage, en.Desired, en.PreviousRate = "adjusting", &next, before.Options["bandwidth"]
+		if err := s.Record(id, en); err != nil {
+			return err
+		}
+		change := en
+		change.Queue = before
+		if err := s.live(id, AwaitingConfirm); err != nil {
+			return err
+		}
+		if err := s.Runtime.Execute(ctx, change, Trial); err != nil {
+			return err
+		}
+		en.Stage, en.PreviousRate = "verified", 0
+		return s.Record(id, en)
+	})
 }
 
 func (s *Store) ReapplyQueue(ctx context.Context) error {

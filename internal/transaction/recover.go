@@ -75,7 +75,7 @@ func (s *Store) recover(ctx context.Context, id ID, g uint64) error {
 			if en.Stage == "reverted" {
 				reverted[key] = true
 			}
-			if en.Stage == "applied" || en.Stage == "verified" || en.Stage == "restoring-default" {
+			if en.Stage == "applied" || en.Stage == "verified" || en.Stage == "adjusting" || en.Stage == "restoring-default" {
 				applied[key] = en
 			}
 		}

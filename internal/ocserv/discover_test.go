@@ -8,6 +8,20 @@ import (
 	"testing"
 )
 
+func TestOuterBBR(t *testing.T) {
+	const socket = `0 42 local:443 remote:123 users:(("ocserv-worker",pid=17,fd=12)) cgroup:/system.slice/ocserv.service `
+	other := strings.Replace(socket, "ocserv.service", "ocserv-other.service", 1) + "cubic"
+	if m := outerBBR(other, "ocserv.service", nil); m.Status == "valid" {
+		t.Fatal(m)
+	}
+	if m := outerBBR(socket+"bbr rtt:12\n"+other, "ocserv.service", nil); m.Status != "valid" || !m.Value {
+		t.Fatal(m)
+	}
+	if m := outerBBR(socket+"bbr\n"+socket+"cubic", "ocserv.service", nil); m.Status != "valid" || m.Value {
+		t.Fatal(m)
+	}
+}
+
 func TestReconnectedWorker(t *testing.T) {
 	for _, r := range []struct {
 		raw, protocol string

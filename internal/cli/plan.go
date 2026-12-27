@@ -21,6 +21,7 @@ import (
 )
 
 type planFlags struct {
+	vpnUser                                           string
 	baseline, reports                                 string
 	mode, policy, bandwidth, download, upload, memory string
 	clients                                           uint64
@@ -31,6 +32,7 @@ type planFlags struct {
 }
 
 func (p *planFlags) bind(fs *flag.FlagSet) {
+	fs.StringVar(&p.vpnUser, "vpn-user", "", "existing per-user ocserv configuration")
 	fs.StringVar(&p.baseline, "baseline", "", "paired server report ID")
 	fs.StringVar(&p.mode, "mode", "", "strategy")
 	fs.StringVar(&p.policy, "policy", "", "JSON intent")
@@ -69,6 +71,12 @@ func (p planFlags) intent(module string) (tuning.Intent, error) {
 			return u, fmt.Errorf("invalid policy")
 		}
 		u = *policy
+	}
+	if p.vpnUser != "" {
+		if u.VPNUser != "" && u.VPNUser != p.vpnUser {
+			return u, fmt.Errorf("conflicting VPN user")
+		}
+		u.VPNUser = p.vpnUser
 	}
 	if module != "" {
 		u.Module = module
@@ -163,8 +171,36 @@ func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent,
 		return tuning.Plan{}, e
 	}
 	s := env.Data.(report.Result).Snapshot
+	if u.AdaptiveFloor != 0 {
+		if o.Replay != "" || !system.Unit(o.Service) || len(s.Instances) != 1 || !s.Instances[0].Active || s.Instances[0].Service != o.Service {
+			return tuning.Plan{}, fmt.Errorf("adaptive CAKE requires one active --service")
+		}
+		u.Service = o.Service
+		u.Port = s.Instances[0].Settings["tcp-port"]
+		if _, err := sampleOuter(ctx, u); err != nil {
+			return tuning.Plan{}, err
+		}
+	}
+	if u.VPNUser != "" {
+		if o.Replay != "" || len(s.Instances) != 1 {
+			return tuning.Plan{}, fmt.Errorf("select one live ocserv service for no-udp")
+		}
+		i := &s.Instances[0]
+		path, value, err := transaction.UserConfig("/", i.Config, u.VPNUser)
+		if err != nil {
+			return tuning.Plan{}, err
+		}
+		u.UserFile = path
+		if i.Settings == nil {
+			i.Settings = map[string]string{}
+		}
+		i.Settings["no-udp"] = value
+	}
 	if o.Replay == "" {
 		q, err := liveInputs(ctx, &s, u)
+		if u.AdaptiveFloor != 0 && err == nil && !q.Tunnel {
+			return tuning.Plan{}, fmt.Errorf("adaptive CAKE requires a dedicated TUN")
+		}
 		if err != nil && u.Set["qdisc"] != "" {
 			if u.Set["qdisc"] != "fq-auto" {
 				return tuning.Plan{}, err
@@ -201,6 +237,9 @@ func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent,
 
 func printPlan(w io.Writer, p tuning.Plan, zh bool) error {
 	var b strings.Builder
+	if p.Intent.VPNUser != "" {
+		fmt.Fprintf(&b, "VPN user: %q\n", p.Intent.VPNUser)
+	}
 	fmt.Fprintf(&b, "%s %s  %s %d B  %s %d\n%s\n", msg(zh, "Mode", "模式"), p.Mode, msg(zh, "Budget", "预算"), p.Budget, msg(zh, "Changes", "变更"), len(p.Operations), p.Digest)
 	for _, d := range p.Decisions {
 		if d.Reason == "protected policy" {

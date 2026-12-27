@@ -61,6 +61,44 @@ func (a Adapter) checkSysctlNamespace(op tuning.Operation, recovery bool) error 
 	return nil
 }
 
+// UserConfig resolves only an existing per-user override, never a shared fallback.
+func UserConfig(root, main, user string) (string, string, error) {
+	if !filepath.IsAbs(main) || !filepath.IsLocal(user) || user == "." || filepath.Base(user) != user {
+		return "", "", ErrAuthorization
+	}
+	conf, err := Capture(filepath.Join(root, main))
+	if err != nil {
+		return "", "", err
+	}
+	dir, err := ocserv.Value(conf.Data, "", "config-per-user")
+	if err != nil || !filepath.IsAbs(dir) {
+		return "", "", fmt.Errorf("requires one absolute config-per-user directory")
+	}
+	path := filepath.Join(dir, user)
+	img, err := Capture(filepath.Join(root, path))
+	if err != nil {
+		return "", "", err
+	}
+	if !img.Exists || img.Path != filepath.Join(root, path) || img.Path == conf.Path {
+		return "", "", fmt.Errorf("requires an existing, non-symlink user file")
+	}
+	fallback, ok, err := ocserv.OptionalValue(conf.Data, "", "default-user-config")
+	if err != nil {
+		return "", "", err
+	}
+	if ok {
+		resolved, err := filepath.EvalSymlinks(filepath.Join(root, fallback))
+		if !filepath.IsAbs(fallback) || err != nil || resolved == img.Path {
+			return "", "", fmt.Errorf("cannot isolate user from default-user-config")
+		}
+	}
+	value, err := ocserv.Value(img.Data, "", "no-udp")
+	if err != nil || value != "true" && value != "false" {
+		return "", "", fmt.Errorf("requires one explicit no-udp = true or false in user file")
+	}
+	return path, value, nil
+}
+
 func (a Adapter) Prepare(ctx context.Context, op tuning.Operation, persistent bool) (Entry, error) {
 	en := Entry{Operation: op, Persistent: persistent}
 	sp, ok := tuning.Lookup(op.Key)
@@ -118,6 +156,12 @@ func (a Adapter) Prepare(ctx context.Context, op tuning.Operation, persistent bo
 			return en, nil
 		}
 		path = filepath.Join(a.Root, op.Scope.Config)
+		if op.Key == "no-udp" {
+			file, _, err := UserConfig(a.Root, op.Scope.MainConfig, filepath.Base(op.Scope.Config))
+			if err != nil || file != op.Scope.Config {
+				return en, errors.Join(ErrDrift, err)
+			}
+		}
 	case "systemd":
 		if !a.AllowRestart {
 			return en, ErrAuthorization
@@ -156,8 +200,10 @@ func (a Adapter) Prepare(ctx context.Context, op tuning.Operation, persistent bo
 		if e != nil {
 			return en, e
 		}
-		if e = ocserv.Validate(ctx, a.Run, path, en.Next); e != nil {
-			return en, e
+		if op.Key != "no-udp" {
+			if e = ocserv.Validate(ctx, a.Run, path, en.Next); e != nil {
+				return en, e
+			}
 		}
 	case "sysctl":
 		if !img.Exists {
@@ -382,7 +428,7 @@ func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 	} else {
 		return ErrIntegrity
 	}
-	if op.Kind == "sysctl" || op.Kind == "qdisc" {
+	if op.Kind == "sysctl" || op.Kind == "qdisc" || op.Key == "no-udp" {
 		return nil
 	}
 	if op.Kind == "ocserv" {

@@ -76,7 +76,11 @@ func Rebuild(q QueueImage) ([][]string, error) {
 			// Deleting the trial root restores the kernel default, including its zero handle.
 			return [][]string{{"qdisc", "del", "dev", q.Device, "root"}}, nil
 		}
-		if q.Kind != "fq" || q.Handle == "" || q.Handle == "0:" {
+		if q.Kind == "cake" {
+			if q.Handle != "7f01:" || q.Options["bandwidth"]%8 != 0 {
+				return nil, fmt.Errorf("unsupported tunnel CAKE handle or rate")
+			}
+		} else if q.Kind != "fq" || q.Handle == "" || q.Handle == "0:" {
 			return nil, fmt.Errorf("unsupported tunnel root")
 		}
 	}
@@ -115,6 +119,9 @@ func Rebuild(q QueueImage) ([][]string, error) {
 		}
 		unit := map[string]string{"target": "us", "interval": "us", "bandwidth": "bit", "maxrate": "bit"}[k]
 		args = append(args, k, strconv.FormatUint(n, 10)+unit)
+	}
+	if q.Tunnel && q.Kind == "cake" {
+		args = append(args, "besteffort", "flows", "rtt", "100ms")
 	}
 	if q.Tunnel && q.Kind == "fq" && q.Options["maxrate"] == 0 {
 		// fq retains the previous limit when maxrate is omitted.
@@ -171,6 +178,7 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 			return q, e
 		}
 	}
+	var legacyClasses string
 	for _, probe := range []struct {
 		kind, scope string
 		out         *json.RawMessage
@@ -183,16 +191,13 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 		if e != nil {
 			return q, e
 		}
-		// Older iproute2 lacks JSON output for class dumps. Confirm the
-		// empty dump in text mode before recording an empty class list.
+		// Older iproute2 lacks JSON output for class dumps.
 		if probe.kind == "class" && len(data) == 0 {
 			plain, err := run(ctx, "tc", args[1:]...)
 			if err != nil {
 				return q, err
 			}
-			if len(plain) != 0 {
-				return q, fmt.Errorf("queue has dependent objects")
-			}
+			legacyClasses = strings.TrimSpace(string(plain))
 			data = []byte("[]")
 		}
 		*probe.out = data
@@ -212,6 +217,43 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 	q.Kind = rows[0].Kind
 	q.Handle = rows[0].Handle
 	q.Options = map[string]uint64{}
+	if q.Tunnel && q.Kind == "cake" {
+		// CAKE exports active flow buckets as read-only pseudo-classes.
+		// They appear only after traffic and cannot be restored as policy.
+		var flows []map[string]string
+		if json.Unmarshal(q.Classes, &flows) != nil || flows == nil {
+			return q, fmt.Errorf("invalid CAKE class dump")
+		}
+		if legacyClasses != "" {
+			for line := range strings.SplitSeq(legacyClasses, "\n") {
+				f := strings.Fields(line)
+				if len(f) != 5 || f[0] != "class" || f[3] != "parent" {
+					return q, fmt.Errorf("unknown CAKE class")
+				}
+				flows = append(flows, map[string]string{"class": f[1], "handle": f[2], "parent": f[4]})
+			}
+		}
+		for _, flow := range flows {
+			minor, ok := strings.CutPrefix(flow["handle"], q.Handle)
+			id, err := strconv.ParseUint(minor, 16, 16)
+			if len(flow) != 3 || flow["class"] != "cake" || flow["parent"] != q.Handle || !ok || err != nil || id == 0 || id > 1024 {
+				return q, fmt.Errorf("unknown CAKE class")
+			}
+		}
+		q.Classes = []byte("[]")
+		// Only recognize the fixed trial profile, never a custom CAKE tree.
+		for k, want := range map[string]string{"diffserv": `"besteffort"`, "flowmode": `"flows"`, "nat": "false", "wash": "false", "ingress": "false", "ack-filter": `"disabled"`, "split_gso": "true", "rtt": "100000", "raw": "true", "overhead": "0"} {
+			if string(rows[0].Options[k]) != want {
+				return q, fmt.Errorf("unsupported CAKE option %s", k)
+			}
+			delete(rows[0].Options, k)
+		}
+		if string(rows[0].Options["fwmark"]) == `"0"` {
+			delete(rows[0].Options, "fwmark")
+		}
+	} else if legacyClasses != "" {
+		return q, fmt.Errorf("queue has dependent objects")
+	}
 	for k, b := range rows[0].Options {
 		if q.Tunnel && q.Kind == "fq" {
 			// Some tc JSON keys include a trailing display space.

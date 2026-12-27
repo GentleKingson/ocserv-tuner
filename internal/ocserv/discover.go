@@ -281,6 +281,10 @@ func observe(parent context.Context, i *system.Instance, single bool, pid int) {
 		}
 		i.Checks[key] = listening(string(listeners), proto, i.Settings[proto+"-port"], pid)
 	}
+	if port, err := strconv.ParseUint(i.Settings["tcp-port"], 10, 16); err == nil && port != 0 && system.Unit(i.Service) {
+		raw, err := system.Exec(ctx, "ss", "-HtinpO", "--cgroup", "state", "established", "sport", "=", ":"+strconv.Itoa(int(port)))
+		i.Checks["outer_tcp_all_bbr"] = outerBBR(string(raw), i.Service, err)
+	}
 	args := []string{"--json"}
 	if socket := i.Settings["occtl-socket-file"]; socket != "" {
 		args = append(args, "--socket-file", socket)
@@ -345,6 +349,31 @@ func observe(parent context.Context, i *system.Instance, single bool, pid int) {
 			}
 		}
 	}
+}
+
+// ss -O puts the congestion algorithm immediately after the cgroup. DTLS
+// also has a TCP control socket, so this check does not infer the data path.
+func outerBBR(raw, service string, err error) system.Measurement[bool] {
+	unknown := system.Missing[bool]("ss", err)
+	if err != nil {
+		return unknown
+	}
+	result := unknown
+	for line := range strings.SplitSeq(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 7 || !strings.Contains(fields[4], `("ocserv-worker",pid=`) || !strings.HasPrefix(fields[5], "cgroup:/") || filepath.Base(fields[5]) != service {
+			continue
+		}
+		switch fields[6] {
+		case "bbr":
+			result = system.Valid("ss", true)
+		case "cubic", "reno":
+			return system.Valid("ss", false)
+		default:
+			return unknown
+		}
+	}
+	return result
 }
 
 // A port match without process visibility is insufficient for per-instance attribution.

@@ -17,6 +17,61 @@ plan 和 apply --dry-run 不创建事务。默认 balanced，其他模式有 thr
 
 队列试用额外要求 device、queue_peak_bytes、独占设备及可完整解析的 tc 结构。CAKE 还要求 controlled_egress_bps 指定经过验证的稳定出口速率。例如 `"set":{"qdisc":"cake 90000000"}` 表示 90 Mbps。设备由其他工具管理、出口不稳定、存在过滤器或设备身份变化时不要试用。参见[恢复手册](recovery.md)。
 
+## 仅在服务端试用 TLS、BBR 和 TUN 总限速
+
+当服务端到客户端的公网 UDP 持续丢包时，先保留 DTLS 基线，再按账号试用 TLS。TCP 重传可能让同一隧道里的所有流一起等待，因此要同时比较单流、四流下载和负载下的 RTT。不要按云主机标称带宽直接启用限速，也不要全局关闭 DTLS。
+
+1. 先按[恢复手册](recovery.md)准备独立管理入口和启动保护。主配置必须已有唯一的绝对路径 `config-per-user`，示例账号 `lab` 的独立文件中须已有一行 `no-udp = false`。工具不创建账号文件，不修改主配置或共享的默认文件。先预览，再单独试用：
+
+```sh
+ocserv-tuner plan --service ocserv.service --module ocserv --vpn-user lab --set no-udp=true
+ocserv-tuner apply --service ocserv.service --module ocserv --vpn-user lab --set no-udp=true --temporary --alternate-access --yes --rollback-timeout 300s
+```
+
+2. 等该账号正常重连，用 `occtl show users` 核实数据走 TLS。无需改客户端参数。`ocserv-tuner rollback` 恢复文件，已建立的 TLS 会话会继续使用 TLS，下一次登录才重新允许 DTLS。一次只允许一个活动事务。需要保留账号设置时，另行执行非临时事务并人工确认。
+
+3. BBR 需要作用在服务端发往客户端的**外层 TCP**。专用主机可用 `ocserv-tuner plan --module transport --set net.ipv4.tcp_congestion_control=bbr` 预览，注意该设置影响整个网络命名空间，已有监听套接字可能仍用原算法。共享主机应由管理员用策略路由限定客户端地址和 VPN TCP 源端口，在重连前指定 `congctl lock bbr`。工具不自动改路由。`ocserv-tuner status --service ocserv.service --json` 的 `outer_tcp_all_bbr` 检查 `ss` 中该服务端口、systemd cgroup 下可识别的 ocserv-worker 已连接 TCP 套接字。没有可归属的连接时结果为未知。DTLS 也有 TCP 控制连接，此项不能判断数据协议。
+
+4. 确认出口和 TUN 独占、内核支持 `sch_cake`，且 TUN 为无过滤器的默认 `fq_codel 0:`。以下 `policy.json` 以 3 Mbps 出口、16 MiB 队列预算为例。按实际设备名和实测速率修改，所有流**合计**上限为 2.4 Mbps，速率须为 8 的倍数（bit/s）。
+
+```json
+{"module":"queue","device":"vpns0","dedicated_host":true,"controlled_egress_bps":3000000,"queue_peak_bytes":16777216,"set":{"qdisc":"cake 2400000"}}
+```
+
+```sh
+ocserv-tuner plan --policy policy.json
+ocserv-tuner apply --policy policy.json --temporary --alternate-access --yes --rollback-timeout 300s
+tc -s qdisc show dev vpns0
+ocserv-tuner rollback
+```
+
+固定参数为 `besteffort flows rtt 100ms`。只试用当前 TUN，不持久化，不随重连重新挂载。核实回滚恢复 `fq_codel 0:`。若负载 RTT 仍高且外层重传多，降低试验速率并复测；若吞吐损失不可接受或延迟没有改善，保留原队列。这里控制的是进入隧道的流量，无法修复公网丢包。
+
+## 根据外层 TCP 积压动态调整 CAKE
+
+当固定限速在高峰期仍有明显延迟、低峰期又浪费带宽时，可在上述 TLS + BBR 会话上设置 `adaptive_floor_bps`。以下 `adaptive.json` 在 3 Mbps 出口上从 1.2 至 3 Mbps 之间调速。下限过低会延长拥塞后的恢复时间，过高则可能无法排空积压。下限只约束整形速率，不保证实际吞吐。
+
+`cake` 后的数值是起始速率和上限，不得超过已核实的稳定出口。下限必须小于上限，二者都须为 8 的倍数。省略下限或设为 0 仍使用固定限速。
+
+```json
+{"module":"queue","device":"vpns0","dedicated_host":true,"controlled_egress_bps":3000000,"queue_peak_bytes":16777216,"adaptive_floor_bps":1200000,"set":{"qdisc":"cake 3000000"}}
+```
+
+```sh
+ocserv-tuner plan --service ocserv.service --policy adaptive.json
+ocserv-tuner apply --service ocserv.service --policy adaptive.json --temporary --alternate-access --yes --rollback-timeout 300s
+```
+
+工具在前台运行，标准错误记录每次调速。请保持独立管理入口。试验窗口为 10 秒至 15 分钟，预留最后 2 秒开始恢复；中断、采样失败或连接更换也会尝试恢复，异常退出仍由 systemd 定时器保护。只支持实时 `apply --temporary`，不支持 `--compare`、持久化或跨重连。结束后核对 `transaction status` 和 `tc qdisc show dev vpns0`。
+
+每秒读取一次服务端 `ss`，按服务 cgroup、TCP 端口和 `/proc` 中 worker 打开的 TUN 设备匹配连接。需要可见的 BBR 套接字、连接标识及 `bytes_acked` 计数器。检测到 worker 的 UDP 套接字时停止。先独立核实 TLS，不能用 TCP 控制连接推断实际传输协议。
+
+连续两次采样的 `notsent` 都超过 4 KiB 且超过约 200 ms 的确认量时，工具按最近确认速率的 90% 降速，每步降幅限制在约 12.5% 至 50%。积压比上次减少超过四分之一时暂停降速。
+
+积压回落到约 50 ms 或一个报文以内、确认速率达到当前限速的三分之一时，低于上限 75% 的阶段连续两次后上调 25%，接近上限时连续三次后上调 12.5%。空闲时不探速。该策略只观测外层 TCP 发送积压，不能识别所有公网拥塞。
+
+验证转发时，从客户端经 VPN 下载独立源站的数据，并在服务端核对双向转发计数。先后比较默认队列、固定 CAKE 和自适应 CAKE，同时采集负载 RTT 和吞吐。若日志没有调速，结果只说明起始限速的表现；不要把它算作动态调速的收益。
+
 ## 在独占 TUN 上自动选择 fq
 
 此策略仅适合由本机发送 TCP 数据的 DTLS 下载。先用[持续测速](benchmark.md)采集 B 路径的服务端基线。核实 OpenConnect 已建立 DTLS，记录服务端报告 ID。确认内核路由经过指定的独占 TUN。转发源的重传发生在另一台机器上，需要单独测量。

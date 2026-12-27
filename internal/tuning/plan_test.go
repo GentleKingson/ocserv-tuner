@@ -57,6 +57,9 @@ func TestRegistryBoundaries(t *testing.T) {
 			s.Instances[0].Settings[sp.Key] = before
 			s.Parameters[sp.Key] = system.Valid("test", before)
 			u := Intent{Module: sp.Module, Clients: 2, Set: map[string]string{sp.Key: target}}
+			if sp.Key == "no-udp" {
+				u.VPNUser, u.UserFile = "lab", "/etc/users/lab"
+			}
 			p, e := Build(s, nil, u)
 			if e != nil || len(p.Operations) != 1 {
 				t.Fatal(e, p.Operations)
@@ -74,6 +77,21 @@ func TestRegistryBoundaries(t *testing.T) {
 	}
 }
 
+func TestNoGlobalTransportOverride(t *testing.T) {
+	u := Intent{Module: "ocserv", Set: map[string]string{"no-udp": "true"}}
+	for _, user := range []string{"", ".", "..", "../lab", "lab/other", "/lab"} {
+		u.VPNUser = user
+		if err := u.Validate(); err == nil {
+			t.Fatalf("accepted user %q", user)
+		}
+	}
+	u.VPNUser = "lab"
+	u.Set["dpd"] = "30"
+	if err := u.Validate(); err == nil {
+		t.Fatal("mixed global and user changes")
+	}
+}
+
 func TestQueueRateBound(t *testing.T) {
 	s := sample()
 	for k, n := range map[string]uint64{"queue_recoverable": 1, "egress_ifindex": 2, "queue_peak_bytes": 1024, "controlled_egress": 1, "stable_egress_bps": 100000000} {
@@ -82,5 +100,31 @@ func TestQueueRateBound(t *testing.T) {
 	s.Interfaces = []system.Interface{{Name: "eth0", Index: 2, Qdisc: "fq"}}
 	if _, e := Build(s, nil, Intent{Set: map[string]string{"qdisc": "cake 999999999"}}); e == nil {
 		t.Fatal("rate exceeds verified egress")
+	}
+	s.Interfaces[0] = system.Interface{Name: "vpns0", Index: 2, Qdisc: "fq_codel"}
+	u := Intent{Module: "queue", Device: "vpns0", Dedicated: true, TunnelIdentity: "boot/net/9", QueuePeak: 1024, Egress: 3000000, Set: map[string]string{"qdisc": "cake 2400000"}}
+	if p, err := Build(s, nil, u); err != nil || len(p.Operations) != 1 || p.Operations[0].Target != "cake 2400000" {
+		t.Fatal(p.Operations, err)
+	}
+	for _, rate := range []string{"cake 2400001", "cake 3000008"} {
+		u.Set["qdisc"] = rate
+		if _, err := Build(s, nil, u); err == nil {
+			t.Fatal(rate)
+		}
+	}
+	u.Set["qdisc"] = "cake 2400000"
+	for _, floor := range []uint64{128001, 2400000, 2500000} {
+		u.AdaptiveFloor = floor
+		if _, err := Build(s, nil, u); err == nil {
+			t.Fatal("invalid adaptive floor", floor)
+		}
+	}
+	u.AdaptiveFloor = 128000
+	if p, err := Build(s, nil, u); err != nil || len(p.Operations) != 1 || p.Operations[0].Target != "cake 2400000" {
+		t.Fatal(p.Operations, err)
+	}
+	s.Interfaces[0].Qdisc = "fq"
+	if _, err := Build(s, nil, u); err == nil {
+		t.Fatal("replaced existing fq")
 	}
 }

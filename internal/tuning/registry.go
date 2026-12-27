@@ -2,6 +2,7 @@ package tuning
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,11 @@ type FQBaseline struct {
 }
 
 type Intent struct {
+	AdaptiveFloor  uint64            `json:"adaptive_floor_bps,omitempty"`
+	Service        string            `json:"-"`
+	Port           string            `json:"-"`
+	VPNUser        string            `json:"vpn_user,omitempty"`
+	UserFile       string            `json:"-"`
 	ActiveFlows    uint64            `json:"active_flows,omitempty"`
 	TunnelIdentity string            `json:"-"`
 	Baseline       FQBaseline        `json:"-"`
@@ -40,13 +46,14 @@ type Intent struct {
 	MemoryBudget   uint64            `json:"memory_budget"`
 }
 type ScopeKey struct {
-	Host      string `json:"host"`
-	Namespace string `json:"namespace,omitempty"`
-	Device    string `json:"device,omitempty"`
-	Index     int    `json:"ifindex,omitempty"`
-	Identity  string `json:"identity,omitempty"`
-	Service   string `json:"service,omitempty"`
-	Config    string `json:"config,omitempty"`
+	Host       string `json:"host"`
+	Namespace  string `json:"namespace,omitempty"`
+	Device     string `json:"device,omitempty"`
+	Index      int    `json:"ifindex,omitempty"`
+	Identity   string `json:"identity,omitempty"`
+	Service    string `json:"service,omitempty"`
+	Config     string `json:"config,omitempty"`
+	MainConfig string `json:"main_config,omitempty"`
 }
 type Spec struct {
 	Key, Module, Kind, Type, Rule, Activation, Risk string
@@ -75,6 +82,7 @@ type Cost struct {
 }
 
 var registry = []Spec{
+	{"no-udp", "ocserv", "ocserv", "bool", "", "new-connection", "high", true},
 	{"mtu", "ocserv", "ocserv", "mtu", "NET-001", "new-connection", "high", false},
 	{"try-mtu-discovery", "ocserv", "ocserv", "bool", "NET-001", "new-connection", "medium", false},
 	{"dpd", "ocserv", "ocserv", "seconds", "NAT-001", "reload", "medium", false},
@@ -144,7 +152,23 @@ func (s Spec) Valid(v string) bool {
 	}
 	return n > 0 && n <= 1<<31-1
 }
+func (u Intent) CAKECeiling() uint64 {
+	rate, ok := strings.CutPrefix(u.Set["qdisc"], "cake ")
+	if !ok {
+		return 0
+	}
+	return number(rate)
+}
+
 func (u Intent) Validate() error {
+	if u.AdaptiveFloor != 0 && (u.Module != "queue" || !u.Dedicated || u.Device == "" || u.AdaptiveFloor%8 != 0 || u.AdaptiveFloor >= u.CAKECeiling() || u.CAKECeiling()%8 != 0 || u.CAKECeiling() > u.Egress) {
+		return fmt.Errorf("adaptive CAKE requires a dedicated queue and byte-aligned floor < ceiling <= egress")
+	}
+	if u.VPNUser != "" || u.Set["no-udp"] != "" {
+		if u.Set["no-udp"] == "" || len(u.Set) != 1 || !filepath.IsLocal(u.VPNUser) || filepath.Base(u.VPNUser) != u.VPNUser || u.VPNUser == "." || strings.ContainsAny(u.VPNUser, "\x00\r\n") {
+			return fmt.Errorf("no-udp requires a single VPN user and a separate plan")
+		}
+	}
 	if _, ok := strategies[u.Mode]; !ok && u.Mode != "" && u.Mode != Auto || u.RTT < 0 || !slices.Contains([]string{"", "path", "ocserv", "transport", "queue", "resource"}, u.Module) {
 		return errRange
 	}

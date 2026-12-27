@@ -120,6 +120,9 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 	u.Mode = SelectMode(u.Mode, fs)
 	var ds []Decision
 	for _, sp := range registry {
+		if (sp.Key == "no-udp") != (u.VPNUser != "") {
+			continue
+		}
 		path := sp.Rule == "NAT-001" || sp.Rule == "NET-001" && sp.Kind == "ocserv"
 		if u.Module != "" && u.Module != sp.Module && !(u.Module == "path" && path) {
 			continue
@@ -133,6 +136,9 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 		}
 		for _, i := range instances {
 			scope := ScopeKey{Host: s.BootID, Namespace: s.Namespace, Service: i.Service, Config: i.Config}
+			if sp.Key == "no-udp" {
+				scope.MainConfig, scope.Config = i.Config, u.UserFile
+			}
 			if sp.Key == "fs.file-max" {
 				scope.Namespace = ""
 			}
@@ -163,7 +169,18 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 				d.Candidate = v
 				d.Reason = "explicit trial"
 				if sp.Kind == "qdisc" {
-					if v == "fq-auto" {
+					if scope.Identity != "" && strings.HasPrefix(old, "cake ") {
+						d.State, d.Reason = "blocked", "preserve existing CAKE policy"
+					} else if scope.Identity != "" && strings.HasPrefix(v, "cake ") {
+						rate := number(strings.TrimPrefix(v, "cake "))
+						d.Reason = "aggregate TUN shaping, all flows share one rate"
+						if u.AdaptiveFloor != 0 {
+							d.Reason = fmt.Sprintf("adaptive CAKE %d..%d bit/s, %s outer TCP", u.AdaptiveFloor, rate, u.Service)
+						}
+						if old != "fq_codel" || u.Module != "queue" || !u.Dedicated || u.QueuePeak == 0 || rate%8 != 0 || rate > u.fqCapacity() {
+							d.State, d.Reason = "blocked", "requires default TUN, dedicated egress and byte-aligned CAKE rate within capacity"
+						}
+					} else if v == "fq-auto" {
 						d.Candidate, d.Reason = fqAuto(u, scope, old)
 					} else if scope.Identity != "" || strings.HasPrefix(v, "fq maxrate ") {
 						d.Reason = "manual tunnel control"

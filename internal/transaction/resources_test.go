@@ -55,6 +55,42 @@ func TestSysctlRecoveryNamespace(t *testing.T) {
 	}
 }
 
+func TestPerUserTransport(t *testing.T) {
+	a := Adapter{Root: t.TempDir()}
+	main := a.Root + "/ocserv.conf"
+	fixtureFile(t, main, "config-per-user = /users/\n")
+	fixtureFile(t, a.Root+"/users/lab", "no-udp = false # keep\n")
+	op := tuning.Operation{Kind: "ocserv", Key: "no-udp", Before: "false", Target: "true", Scope: tuning.ScopeKey{Service: "ocserv.service", MainConfig: "/ocserv.conf", Config: "/users/lab"}}
+	en, err := a.Prepare(t.Context(), op, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []Phase{Trial, Verify, Undo} {
+		if err := a.Execute(t.Context(), en, phase); err != nil {
+			t.Fatal(phase, err)
+		}
+		want := "true"
+		if phase == Undo {
+			want = "false"
+		}
+		if data, err := os.ReadFile(en.Path); err != nil || string(data) != "no-udp = "+want+" # keep\n" {
+			t.Fatal(phase, string(data), err)
+		}
+	}
+	if err := os.Symlink("lab", a.Root+"/users/alias"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"alias", "../lab", "missing"} {
+		if _, _, err := UserConfig(a.Root, "/ocserv.conf", name); err == nil {
+			t.Fatal(name)
+		}
+	}
+	fixtureFile(t, main, "config-per-user = /users/\ndefault-user-config = /users/lab\n")
+	if _, err := a.Prepare(t.Context(), op, false); err == nil {
+		t.Fatal("shared fallback")
+	}
+}
+
 func TestSeparateRuntime(t *testing.T) {
 	root := t.TempDir()
 	kernel := filepath.Join(root, "proc/sys/net/core/rmem_max")
@@ -456,6 +492,92 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 	}
 	filters = "[]"
 	op.Before, op.Target = "fq_codel", "fq maxrate 240000000"
+	t.Run("AggregateCAKE", func(t *testing.T) {
+		const cake = `[{"kind":"cake","handle":"7f01:","root":true,"options":{"bandwidth":300000,"diffserv":"besteffort","flowmode":"flows","nat":false,"wash":false,"ingress":false,"ack-filter":"disabled","split_gso":true,"rtt":100000,"raw":true,"overhead":0,"fwmark":"0"}}]`
+		adapter, trial := a, op
+		trial.Target = "cake 2400000"
+		classes := `[{"class":"cake","handle":"7f01:17e","parent":"7f01:"}]`
+		adapter.Run = func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+			if queue == cake && strings.Join(args, " ") == "-j class show dev vpns0" {
+				return []byte(classes), nil
+			}
+			return a.Run(ctx, cmd, args...)
+		}
+		adapter.sendQueue = func(_ context.Context, msg []byte) error {
+			order := binary.NativeEndian
+			if string(msg[40:45]) != "cake\x00" || order.Uint32(msg[24:]) != 0x7f010000 {
+				t.Fatal("wrong root")
+			}
+			if order.Uint16(msg[4:]) == 37 {
+				queue = codel
+			} else {
+				if order.Uint16(msg[6:]) != 0x605 || order.Uint64(msg[56:]) != 300000 {
+					t.Fatal("wrong rate or flags")
+				}
+				queue = cake
+			}
+			return nil
+		}
+		en, err := adapter.Prepare(ctx, trial, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, phase := range []Phase{Trial, Verify, Undo} {
+			if err := adapter.Execute(ctx, en, phase); err != nil {
+				t.Fatal(phase, err)
+			}
+			if phase == Verify {
+				original := classes
+				classes = strings.Replace(original, "cake", "htb", 1)
+				if err := adapter.Execute(ctx, en, Undo); err == nil {
+					t.Fatal("ignored foreign class")
+				}
+				classes = original
+				queue = strings.Replace(cake, "besteffort", "diffserv3", 1)
+				if err := adapter.Execute(ctx, en, Undo); err == nil {
+					t.Fatal("removed modified queue")
+				}
+				queue = cake
+			}
+		}
+		if queue != codel {
+			t.Fatal(queue)
+		}
+		// A process can die on either side of the kernel's acknowledgement.
+		for _, changed := range []bool{false, true} {
+			store := testStore(t)
+			store.Runtime = fakeRuntime("")
+			store.Runtime.Prepare = adapter.Prepare
+			store.Runtime.Execute = adapter.Execute
+			plan := trialPlan()
+			trial.Activation, trial.Risk = "runtime", "high"
+			plan.Operations = []tuning.Operation{trial}
+			plan.Intent = tuning.Intent{AdaptiveFloor: 128000, Set: map[string]string{"qdisc": trial.Target}, Module: "queue", Device: "vpns0", Dedicated: true, Egress: 3000000}
+			plan.Digest = plan.Hash()
+			id, err := store.Apply(ctx, plan, Options{Authorized: true, AlternateAccess: true, Temporary: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AdjustCAKE(ctx, id, 2400008); !errors.Is(err, ErrAuthorization) {
+				t.Fatal(err)
+			}
+			store.Runtime.Execute = func(ctx context.Context, entry Entry, phase Phase) error {
+				if phase == Trial {
+					if changed {
+						queue = strings.Replace(cake, "300000", "150000", 1)
+					}
+					return context.DeadlineExceeded
+				}
+				return adapter.Execute(ctx, entry, phase)
+			}
+			if err := store.AdjustCAKE(ctx, id, 1200000); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			if err := store.Recover(ctx, id); err != nil || queue != codel {
+				t.Fatal(changed, queue, err)
+			}
+		}
+	})
 	t.Run("NegotiatedMTU", func(t *testing.T) {
 		defer func() { queue, fail = codel, false }()
 		initial := strings.Replace(codel, "1334", "1500", 1)

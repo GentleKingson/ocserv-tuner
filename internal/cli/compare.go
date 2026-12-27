@@ -185,6 +185,9 @@ func (o benchOptions) integrate(ctx context.Context, pf planFlags, co CollectOpt
 	if e != nil {
 		return env, e
 	}
+	if u.AdaptiveFloor != 0 {
+		return env, fmt.Errorf("use apply --temporary for adaptive CAKE, not --compare")
+	}
 	profile, e := o.profile()
 	if e != nil {
 		return env, e
