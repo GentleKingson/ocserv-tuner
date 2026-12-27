@@ -1,6 +1,8 @@
 # 构建与发布
 
-make check 执行格式、vet 和测试。另跑 go test -race -timeout 120s ./...。make dist VERSION=v0.1.2 在 dist 生成两份 Linux 服务端归档、五份客户端归档和 SHA256SUMS，用临时密钥分别验证 amd64 和 arm64 服务端归档并拒绝损坏的副本。本地示例版本仅用于构建。项目采用 [Apache-2.0](LICENSE)，验收代码保留[上游声明](tests/acceptance/NOTICE)和[上游许可证](tests/acceptance/LICENSE.ocserv-pkg)。
+推送到 `main` 和提交 PR 时，**Build** 只检查程序能否运行：Linux amd64 和 arm64 服务端执行非 root 快速诊断，Linux 双架构、macOS 和 Windows 客户端检查启动提示并在本机回环配对。手动运行 Build 或推送 `v*` 标签时，另跑全量测试、竞态检测、调优预览和跨平台打包。
+
+make check 执行格式、vet 和测试。另跑 go test -race -timeout 120s ./...。make dist VERSION=v0.1.2 在 dist 生成两份 Linux 服务端归档、五份客户端归档和 SHA256SUMS，用临时密钥分别验证 amd64 和 arm64 服务端归档并拒绝损坏的副本。本地示例版本仅用于构建。项目采用 [Apache-2.0](LICENSE)。
 
 ## 首次发布配置清单
 
@@ -22,8 +24,9 @@ make check 执行格式、vet 和测试。另跑 go test -race -timeout 120s ./.
 
 ## 隔离验收
 
-在 Actions 手动运行 **VPN acceptance**。默认用 trixie 验收 amd64 和 arm64。单测 ARM64 时选 `architecture=arm64`；再选 `distribution=all` 可覆盖五个发行版。两项都选 `all` 时共运行 10 个任务，分别归档为 `evidence-<发行代号>-<架构>`。
+在 Actions 手动运行 **Acceptance**。它只读仓库，不参与发布。`architecture` 可选 `amd64`、`arm64` 或 `all`。`suite` 默认 `all`，双架构共 12 个任务：
 
-仅在一次性 GitHub 托管 Linux Runner 上运行 `make acceptance DIST=trixie RELEASE=latest`。客户端在原生架构的网络命名空间内运行，服务端使用同架构的 QEMU 来宾，优先使用 KVM，不可用时使用 TCG。两个独立的 qcow2 临时层分别验证发行版包迁移至 1.6.0 再升级至目标版本，以及全新安装后的真实 VPN 连接。目标版本须高于 1.6.0 且提供对应发行版和架构的包。macOS 和 Windows 的真实 VPN 仍需联调。
+- `vpn`：每种架构在原生 Linux Runner 的网络命名空间内启动 ocserv 和 OpenConnect，验证错误密码、TCP、DTLS 数据包、DNS、NAT、并发、重连及直连和隧道测速。共享 Runner 的速率不用于校准调优规则。
+- `packages`：每种架构分别验证 Debian 12/13 和 Ubuntu 22.04/24.04/26.04。Docker 只提供官方根文件系统，systemd-nspawn 分别从干净副本验证全新安装、接管、启停、卸载工具保留服务和配置，以及从发行版包迁移到 ocserv-pkg 1.6.0 再升级到 1.6.1。也可单选 `bookworm`、`trixie`、`jammy`、`noble` 或 `resolute`。
 
-首版代码提交 `a1dac7a` 的[五发行版 KVM 复验](https://github.com/GentleKingson/ocserv-tuner/actions/runs/51877783936)使用 ocserv-pkg 1.6.1。每次验收均需逐个检查当次归档。网络条件用 ping 检查，CPU 配额下另测 B 路径。单次结果不用于自动启用调优规则。检查 results 中的 status、lifecycle、inputs、package.log、passed 与路由、DNS、boot 摘要。基础设施故障应重建来宾再测。缺少证据不能通过验收。
+只跑 ARM64 五组软件包验收时选 `architecture=arm64`、`suite=packages`。容器共享 Runner 内核，各发行版不重复跑 VPN。独立内核、整机重启恢复和非 Linux 客户端实测请按[恢复手册](docs/recovery.md)和[测速说明](docs/benchmark.md)另行验证。脚本来源见 [NOTICE](tests/acceptance/NOTICE)。

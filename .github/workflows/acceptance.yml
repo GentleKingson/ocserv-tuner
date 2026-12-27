@@ -1,63 +1,31 @@
-name: VPN acceptance
+name: Acceptance
 on:
   workflow_dispatch:
     inputs:
-      distribution:
-        type: choice
-        description: Linux guest distribution
-        options: [trixie, bookworm, jammy, noble, resolute, all]
-        default: trixie
       architecture:
+        description: Native Linux architecture
         type: choice
-        description: Linux runner and guest architecture
         options: [all, amd64, arm64]
         default: all
-      release:
-        description: ocserv-pkg tag or latest
-        type: string
-        default: latest
+      suite:
+        description: Real VPN, all packages, or one package distribution
+        type: choice
+        options: [all, vpn, packages, bookworm, trixie, jammy, noble, resolute]
+        default: all
 permissions:
   contents: read
 jobs:
-  plan:
-    runs-on: ubuntu-24.04
-    outputs:
-      systems: ${{ steps.inputs.outputs.systems }}
-      architectures: ${{ steps.inputs.outputs.architectures }}
-      tag: ${{ steps.inputs.outputs.tag }}
-    steps:
-      - id: inputs
-        env:
-          DIST: ${{ inputs.distribution }}
-          ARCH: ${{ inputs.architecture }}
-          TAG: ${{ inputs.release }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          systems='["bookworm","trixie","jammy","noble","resolute"]'
-          if [[ "$DIST" != all ]]; then
-            [[ $DIST =~ ^(trixie|bookworm|jammy|noble|resolute)$ ]]
-            systems="[\"$DIST\"]"
-          fi
-          case "$ARCH" in
-            all) architectures='["amd64","arm64"]' ;;
-            amd64|arm64) architectures="[\"$ARCH\"]" ;;
-            *) exit 1 ;;
-          esac
-          if [[ $TAG == latest ]]; then TAG=$(gh release view -R GentleKingson/ocserv-pkg --json tagName -q .tagName); fi
-          [[ $TAG =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[1-9][0-9]*)?$ ]]
-          echo "systems=$systems" >> "$GITHUB_OUTPUT"
-          echo "architectures=$architectures" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-  vm:
-    needs: plan
+  acceptance:
     strategy:
       fail-fast: false
       matrix:
-        dist: ${{ fromJSON(needs.plan.outputs.systems) }}
-        arch: ${{ fromJSON(needs.plan.outputs.architectures) }}
+        arch: ${{ fromJSON(inputs.architecture == 'all' && '["amd64","arm64"]' || format('["{0}"]', inputs.architecture)) }}
+        suite: >-
+          ${{ fromJSON(inputs.suite == 'all' && '["vpn","bookworm","trixie","jammy","noble","resolute"]' ||
+              inputs.suite == 'packages' && '["bookworm","trixie","jammy","noble","resolute"]' ||
+              format('["{0}"]', inputs.suite)) }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 135
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -66,16 +34,27 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Package lifecycle, QEMU and network namespace acceptance
+      - name: Build on the native runner
         env:
-          DIST: ${{ matrix.dist }}
-          GOARCH: ${{ matrix.arch }}
-          RELEASE: ${{ needs.plan.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          test "$(go env GOHOSTARCH)" = "$ARCH"
+          test -c /dev/net/tun
+          make build
+          sudo apt-get update -o APT::Update::Error-Mode=any
+      - name: TCP, DTLS and paired benchmarks
+        if: matrix.suite == 'vpn'
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o build/ocserv-tuner-client ./cmd/ocserv-tuner-client
+          sudo systemctl mask --runtime ocserv.service ocserv.socket
+          sudo apt-get install -y --no-install-recommends ocserv openconnect dnsmasq-base dnsutils tcpdump nftables iputils-ping
+          sudo timeout 180 unshare -mnpf --kill-child --mount-proc bash tests/acceptance/vpn.sh "$(readlink /proc/self/ns/net)"
+      - name: Package lifecycle in systemd-nspawn
+        if: matrix.suite != 'vpn'
+        env:
+          DIST: ${{ matrix.suite }}
           GH_TOKEN: ${{ github.token }}
-        run: make acceptance
-      - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: evidence-${{ matrix.dist }}-${{ matrix.arch }}
-          path: results/
-          retention-days: 7
+        run: |
+          sudo apt-get install -y --no-install-recommends systemd-container slirp4netns
+          bash tests/acceptance/test.sh

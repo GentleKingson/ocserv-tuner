@@ -113,10 +113,6 @@ ocserv-tuner plan --module queue --mode throughput --policy policy.json --set qd
 go run ./cmd/ocserv-tuner plan --replay internal/system/testdata/tuning.json --mode stability --module ocserv --set dpd=30 --lang zh-CN
 ```
 
-此样本将 dpd 从 90 秒调整到 30 秒，只展示计划。真实 apply 拒绝回放输入。计时器、开机恢复与服务保护须在 Linux 来宾中另行验证。
-
-## 隔离验收
-
-GitHub Actions 的 VPN acceptance 仅手动触发。默认用 trixie 和最新正式 ocserv-pkg 验收 amd64 和 arm64，可按[维护手册](../MAINTAINING.md#隔离验收)单选系统和架构。OpenConnect 在 Runner 的网络命名空间内连接同架构 QEMU 来宾。结果见 `evidence-<发行代号>-<架构>` 归档。镜像校验或来宾启动失败按基础设施错误处理。共享 Runner 的速率仅供排查，规则校准须另行核对。参见[测速说明](benchmark.md)。
+此样本将 dpd 从 90 秒调整到 30 秒，只展示计划。真实 apply 拒绝回放输入。计时器、开机恢复与服务保护须按[恢复手册](recovery.md)在隔离的 Linux 环境中另行验证。
 
 安装、接管和升级均不会自动执行调优。使用 install --manage 保存的配置副本独立于首次调优的事务基线。

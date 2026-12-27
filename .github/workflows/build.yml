@@ -7,6 +7,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  FULL_CHECKS: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
 jobs:
   server:
     strategy:
@@ -21,13 +23,18 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - run: make check build
-      - run: go test -race -timeout 120s ./...
+      - run: make build
       - name: Non-root read-only smoke test
+        shell: bash
         run: |
           test "$(id -u)" -ne 0
-          go run ./cmd/ocserv-tuner diagnose --quick --json | python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(s["command"]!="diagnose" or s["status"]!="success")'
+          build/ocserv-tuner diagnose --quick --json | python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(s["command"]!="diagnose" or s["status"]!="success")'
+      - if: env.FULL_CHECKS == 'true'
+        run: |
+          make check
+          go test -race -timeout 120s ./...
       - name: Compare passive tuning previews without root
+        if: env.FULL_CHECKS == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -47,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -57,9 +64,20 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - run: go test -count=1 -timeout 120s ./internal/cli/client ./internal/benchmark
-      - run: go test -count=1 -timeout 60s ./internal/system -run TestSplitRoute
-      - if: runner.os == 'Linux'
+      - name: Start client and check loopback pairing
+        shell: bash
+        run: |
+          go build ./cmd/ocserv-tuner-client
+          rc=0
+          ./ocserv-tuner-client 2>usage.txt || rc=$?
+          test "$rc" -eq 2
+          grep -q '^connect IP:PORT ' usage.txt
+          go test -count=1 -timeout 30s -run '^TestNativePair$' ./internal/cli/client
+      - if: env.FULL_CHECKS == 'true'
+        run: go test -count=1 -timeout 120s ./internal/cli/client ./internal/benchmark
+      - if: env.FULL_CHECKS == 'true'
+        run: go test -count=1 -timeout 60s ./internal/system -run TestSplitRoute
+      - if: env.FULL_CHECKS == 'true' && matrix.os == 'ubuntu-24.04'
         run: make dist
   release:
     needs: [server, clients]

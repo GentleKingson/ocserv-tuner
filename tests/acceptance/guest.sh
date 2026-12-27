@@ -3,39 +3,8 @@ set -euo pipefail
 cd /home/tester
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 conf=/etc/ocserv/ocserv.conf
-install=(apt-get install -y --no-remove --no-install-recommends)
-network() {
-    for dev in /sys/class/net/*; do
-        case $(cat "$dev/address") in
-            52:54:00:01:00:02) addr=192.0.2.1 wan=${dev##*/} ;;
-            52:54:00:01:00:03) addr=198.51.100.1 lan=${dev##*/} ;;
-            *) continue ;;
-        esac
-        ip link set "${dev##*/}" up
-        ip addr replace "$addr/24" dev "${dev##*/}"
-    done
-    : "$wan" "$lan"
-    ip address replace 10.78.0.1/32 dev lo
-    echo "$wan" > /run/test-wan
-    sysctl -qw net.ipv4.ip_forward=1
-    nft -f - <<RULES
-table ip acceptance {
- chain postrouting {
-  type nat hook postrouting priority srcnat; policy accept;
-  ip saddr 10.77.0.0/24 oifname "$lan" masquerade
- }
-}
-RULES
-}
-configure() {
-    sed -E -i '/^dpd =/d' "$conf"
-    echo "dpd = 90" >> "$conf"
-    ocserv --test-config --config "$conf"
-}
+[[ $(systemd-detect-virt --container) == systemd-nspawn ]]
 case $1 in
-    prepare)
-        apt-get update -o APT::Update::Error-Mode=any
-        ;;
     migration)
         set -x
         tool=./ocserv-tuner
@@ -84,7 +53,7 @@ UNIT
         "$tool" upgrade --version "$2" --allow-restart --yes --json
         sha256sum -c original
         grep -F '"Channel":"ocserv-pkg"' /var/lib/ocserv-tuner/installation/source.json
-        dpkg-query -W -f='${Version}' ocserv | grep -F "${2%%-*}-"
+        test "$(dpkg-query -W -f='${Version}' ocserv)" = "$(dpkg-deb -f package.deb Version)"
         ;;
     uninstall)
         sha256sum "$conf" /etc/ocserv/passwd >retained
@@ -115,19 +84,7 @@ UNIT
         sha256sum -c original
         test "$(systemctl is-active ocserv)" = inactive
         ;;
-    tools)
-        "${install[@]}" nftables iproute2 kmod
-        # Some Ubuntu cloud kernels split queue disciplines into modules-extra.
-        if ! modprobe sch_fq || ! modprobe sch_fq_codel; then
-            "${install[@]}" "linux-modules-extra-$(uname -r)"
-            modprobe sch_fq
-            modprobe sch_fq_codel
-        fi
-        # Only the disposable guest, before ocserv creates any client TUN.
-        sysctl -qw net.core.default_qdisc=fq_codel
-        ;;
     setup)
-        network
         install -m 600 test.key /etc/ocserv/vpn.key
         install -m 644 test.crt /etc/ocserv/vpn.crt
         install -m 600 passwd /etc/ocserv/
@@ -143,10 +100,8 @@ UNIT
         sha256sum -c accounts
         systemctl is-active ocserv
         systemctl stop ocserv
-        configure
+        ocserv --test-config --config "$conf"
         sha256sum "$conf" >configured
-        configure
-        sha256sum -c configured
         install -m755 ocserv-tuner /usr/local/sbin/
         install -m644 ocserv-tuner-*.service /etc/systemd/system/
         mkdir -p /etc/systemd/system/ocserv.service.d
@@ -166,10 +121,7 @@ UNIT
         old=$(systemctl show -p MainPID --value ocserv)
         systemctl restart ocserv
         test "$old" != "$(systemctl show -p MainPID --value ocserv)"
+        sha256sum -c configured
         ;;
-    boot)
-        systemctl is-enabled ocserv
-        systemctl is-active ocserv
-        network
-        ;;
+    *) exit 2 ;;
 esac
