@@ -13,10 +13,15 @@ func TestReleaseAssets(t *testing.T) {
 		}
 		names[name] = true
 	}
-	if len(names) != 5 || !names["ocserv-tuner-client-v0.1.0-darwin-arm64.tar.gz"] || !names["ocserv-tuner-client-v0.1.0-windows-amd64.zip"] {
+	if len(names) != 7 || !names["ocserv-tuner-client-v0.1.0-darwin-arm64.tar.gz"] || !names["ocserv-tuner-client-v0.1.0-windows-amd64.zip"] {
 		t.Fatal(names)
 	}
-	if _, e := AssetName("v0.1.0", "server", "linux", "arm64"); e == nil {
-		t.Fatal("unexpected arm server")
+	for _, arch := range []string{"amd64", "arm64"} {
+		if !names["ocserv-tuner-v0.1.0-linux-"+arch+".tar.gz"] || !names["ocserv-tuner-client-v0.1.0-linux-"+arch+".tar.gz"] {
+			t.Fatal(names)
+		}
+	}
+	if _, e := AssetName("v0.1.0", "server", "linux", "arm"); e == nil {
+		t.Fatal("unexpected 32-bit ARM server")
 	}
 }

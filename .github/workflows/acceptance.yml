@@ -4,9 +4,14 @@ on:
     inputs:
       distribution:
         type: choice
-        description: Linux x64 guest
+        description: Linux guest distribution
         options: [trixie, bookworm, jammy, noble, resolute, all]
         default: trixie
+      architecture:
+        type: choice
+        description: Linux runner and guest architecture
+        options: [all, amd64, arm64]
+        default: all
       release:
         description: ocserv-pkg tag or latest
         type: string
@@ -18,11 +23,13 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       systems: ${{ steps.inputs.outputs.systems }}
+      architectures: ${{ steps.inputs.outputs.architectures }}
       tag: ${{ steps.inputs.outputs.tag }}
     steps:
       - id: inputs
         env:
           DIST: ${{ inputs.distribution }}
+          ARCH: ${{ inputs.architecture }}
           TAG: ${{ inputs.release }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -32,9 +39,15 @@ jobs:
             [[ $DIST =~ ^(trixie|bookworm|jammy|noble|resolute)$ ]]
             systems="[\"$DIST\"]"
           fi
+          case "$ARCH" in
+            all) architectures='["amd64","arm64"]' ;;
+            amd64|arm64) architectures="[\"$ARCH\"]" ;;
+            *) exit 1 ;;
+          esac
           if [[ $TAG == latest ]]; then TAG=$(gh release view -R GentleKingson/ocserv-pkg --json tagName -q .tagName); fi
           [[ $TAG =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[1-9][0-9]*)?$ ]]
           echo "systems=$systems" >> "$GITHUB_OUTPUT"
+          echo "architectures=$architectures" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
   vm:
     needs: plan
@@ -42,7 +55,8 @@ jobs:
       fail-fast: false
       matrix:
         dist: ${{ fromJSON(needs.plan.outputs.systems) }}
-    runs-on: ubuntu-24.04
+        arch: ${{ fromJSON(needs.plan.outputs.architectures) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 135
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -55,12 +69,13 @@ jobs:
       - name: Package lifecycle, QEMU and network namespace acceptance
         env:
           DIST: ${{ matrix.dist }}
+          GOARCH: ${{ matrix.arch }}
           RELEASE: ${{ needs.plan.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: make acceptance
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: evidence-${{ matrix.dist }}
+          name: evidence-${{ matrix.dist }}-${{ matrix.arch }}
           path: results/
           retention-days: 7

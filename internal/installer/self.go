@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -31,7 +32,7 @@ func VerifyUpdate(pub ed25519.PublicKey, sums, sig []byte, asset string, r io.Re
 	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, sums, sig) {
 		return fmt.Errorf("untrusted manifest")
 	}
-	if !regexp.MustCompile("^ocserv-tuner-v[0-9]+[.][0-9]+[.][0-9]+-linux-amd64[.]tar[.]gz$").MatchString(asset) {
+	if !regexp.MustCompile("^ocserv-tuner-v[0-9]+[.][0-9]+[.][0-9]+-linux-(amd64|arm64)[.]tar[.]gz$").MatchString(asset) {
 		return fmt.Errorf("wrong platform")
 	}
 	h, e := digest(asset, bytes.NewReader(sums))
@@ -95,7 +96,7 @@ func extract(raw []byte, tag string) ([]byte, error) {
 			}
 			exe = b
 		case "SCHEMA":
-			schema = string(b) == "1 "+tag+" linux amd64\n"
+			schema = string(b) == "1 "+tag+" linux "+runtime.GOARCH+"\n"
 		}
 	}
 	if !schema || len(exe) == 0 {
@@ -132,7 +133,7 @@ func Update(ctx context.Context, tag string, check bool) (string, error) {
 	if !versionRE.MatchString(tag) {
 		return "", fmt.Errorf("invalid version")
 	}
-	name, e := AssetName(tag, "server", "linux", "amd64")
+	name, e := AssetName(tag, "server", runtime.GOOS, runtime.GOARCH)
 	if e != nil {
 		return "", e
 	}

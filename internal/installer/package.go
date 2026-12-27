@@ -8,6 +8,7 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -40,7 +41,7 @@ func metadata(ctx context.Context, file string) (string, error) {
 			return "", e
 		}
 		v = strings.TrimSpace(string(b))
-		if k == "Package" && v != "ocserv" || k == "Architecture" && v != "amd64" || v == "" {
+		if k == "Package" && v != "ocserv" || k == "Architecture" && v != runtime.GOARCH || v == "" {
 			return "", fmt.Errorf("wrong %s", k)
 		}
 	}

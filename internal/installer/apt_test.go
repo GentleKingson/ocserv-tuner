@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -21,6 +22,9 @@ func TestOfflineNoFetch(t *testing.T) {
 		t.Fatal(p, e)
 	}
 	r.Offline = false
+	if _, e = parsePlan(r, "Inst ocserv:"+runtime.GOARCH+" (1.2.3 local ["+runtime.GOARCH+"])"); e != nil {
+		t.Fatal(e)
+	}
 	if _, e = parsePlan(r, "Inst ocserv (1.2.4 local [amd64])"); e == nil {
 		t.Fatal("wrong version")
 	}

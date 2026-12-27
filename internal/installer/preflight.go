@@ -11,8 +11,8 @@ import (
 )
 
 func Preflight(ctx context.Context, target string) error {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || os.Geteuid() != 0 {
-		return fmt.Errorf("requires Linux amd64 root")
+	if !system.SupportedServer || os.Geteuid() != 0 {
+		return fmt.Errorf("requires root on Linux amd64 or arm64")
 	}
 	for _, p := range []string{"/run/systemd/system", "/dev/net/tun"} {
 		if _, e := os.Stat(p); e != nil {
@@ -20,8 +20,11 @@ func Preflight(ctx context.Context, target string) error {
 		}
 	}
 	arch, e := system.Exec(ctx, "dpkg", "--print-architecture")
-	if e != nil || strings.TrimSpace(string(arch)) != "amd64" {
-		return fmt.Errorf("dpkg amd64 required")
+	if e != nil {
+		return e
+	}
+	if strings.TrimSpace(string(arch)) != runtime.GOARCH {
+		return fmt.Errorf("dpkg %s required", runtime.GOARCH)
 	}
 	space, e := system.Exec(ctx, "df", "-Pk", "/var", "/usr")
 	if e != nil {

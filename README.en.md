@@ -2,11 +2,11 @@
 
 [中文](README.md) · [v0.1.2 release notes (Chinese)](docs/v0.1.2.md) · [v0.1.1 release notes (Chinese)](docs/v0.1.1.md) · [v0.1.0 release notes (Chinese)](docs/v0.1.0.md) · [Apache-2.0 license](LICENSE)
 
-Inspect ocserv and Linux networking, preview tuning changes, and compare VPN measurements. The server targets Debian 12/13 and Ubuntu 22.04/24.04/26.04 on x64. Clients target Linux and Windows x64 and macOS x64 and ARM64.
+Inspect ocserv and Linux networking, preview tuning changes, and compare VPN measurements. The server targets Debian 12/13 and Ubuntu 22.04/24.04/26.04 on x64 and ARM64. Clients support Linux and macOS on x64 and ARM64, and Windows on x64.
 
 ## Quick start
 
-Use the Go version in go.mod and Make. Run the last two commands on Linux x64.
+Use the Go version in go.mod and Make. `make build` builds the Linux server for the host architecture by default. Use `make build GOARCH=arm64` to cross-compile for ARM64. Run the last two commands on Linux x64 or ARM64.
 
 ```sh
 make check

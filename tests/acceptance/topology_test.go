@@ -1,6 +1,39 @@
 package main
 
-import "testing"
+import (
+	"encoding/hex"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestGuestImages(t *testing.T) {
+	raw, err := os.ReadFile("images")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{}
+	for dist, target := range map[string]string{"bookworm": "deb12", "trixie": "deb13", "jammy": "ubuntu22.04", "noble": "ubuntu24.04", "resolute": "ubuntu26.04"} {
+		for _, arch := range []string{"amd64", "arm64"} {
+			want[dist+" "+arch] = target
+		}
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		fields := strings.Split(line, " ")
+		if len(fields) != 5 {
+			t.Fatal(line)
+		}
+		key := fields[0] + " " + fields[1]
+		digest, err := hex.DecodeString(fields[3])
+		if target, ok := want[key]; !ok || target != fields[2] || err != nil || len(digest) != 32 || !strings.Contains(fields[4], "-"+fields[1]) {
+			t.Fatal(line)
+		}
+		delete(want, key)
+	}
+	if len(want) != 0 {
+		t.Fatal("missing guest images", want)
+	}
+}
 
 func TestRunnerIsolation(t *testing.T) {
 	a := NetworkState{Route: "default", DNS: "example", Boot: "a"}

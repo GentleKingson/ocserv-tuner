@@ -6,6 +6,7 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -60,7 +61,7 @@ func parsePlan(r Request, raw string) (PackagePlan, error) {
 			return p, fmt.Errorf("invalid APT plan")
 		}
 		p.Changes = append(p.Changes, line)
-		name := strings.TrimSuffix(f[1], ":amd64")
+		name := strings.TrimSuffix(f[1], ":"+runtime.GOARCH)
 		_, rest, _ := strings.Cut(line, "(")
 		parts := strings.Fields(rest)
 		if len(parts) == 0 {

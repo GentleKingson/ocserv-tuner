@@ -11,7 +11,6 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
 	"net/netip"
 	"os"
-	"runtime"
 	"time"
 )
 
@@ -131,7 +130,7 @@ func (o benchOptions) trial(ctx context.Context, p tuning.Plan, profile benchmar
 	})
 }
 func (o benchOptions) measureTrial(ctx context.Context, profile benchmark.Profile, opts transaction.Options, plan planForBaseline) (benchmark.Comparison, error) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || os.Geteuid() != 0 || o.bind == "" || o.cred == "" {
+	if !system.SupportedServer || os.Geteuid() != 0 || o.bind == "" || o.cred == "" {
 		return benchmark.Comparison{}, transaction.ErrAuthorization
 	}
 	store, e := transaction.Open(transaction.DefaultRoot)

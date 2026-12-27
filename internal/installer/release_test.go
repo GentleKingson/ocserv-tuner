@@ -19,6 +19,12 @@ func TestReleaseIdentity(t *testing.T) {
 	if _, e = Resolve("1.6.0-2", "deb12", "arm64", strings.NewReader(line)); e == nil {
 		t.Fatal("arch")
 	}
+	armHash := strings.Repeat("b", 64)
+	armName := "ocserv_1.6.0-2.deb12_arm64.deb"
+	arm, e := Resolve("1.6.0-2", "deb12", "arm64", strings.NewReader(line+armHash+"  "+armName+"\n"))
+	if e != nil || arm.Name != armName || arm.SHA256 != armHash || arm.Version != a.Version {
+		t.Fatal(arm, e)
+	}
 	if _, e = Resolve("1.6.0", "deb12", "amd64", strings.NewReader(strings.Replace(line, "-2.", "-1.", 1))); e != nil {
 		t.Fatal(e)
 	}

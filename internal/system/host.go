@@ -13,6 +13,8 @@ import (
 	"strings"
 )
 
+const SupportedServer = runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")
+
 func field(raw, key string) string {
 	for line := range strings.SplitSeq(raw, "\n") {
 		if v, ok := strings.CutPrefix(line, key); ok {

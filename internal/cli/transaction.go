@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -266,8 +265,8 @@ func (t txFlags) run(ctx context.Context, cmd string, args []string, pf planFlag
 	if t.opts.Temporary && t.opts.AutoConfirm || t.opts.Timeout <= 0 || o.Replay != "" || pf.dry {
 		return env, errArgs
 	}
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		return env, fmt.Errorf("requires linux/amd64")
+	if !system.SupportedServer {
+		return env, fmt.Errorf("requires linux/amd64 or linux/arm64")
 	}
 	var p tuning.Plan
 	if cmd == "apply" {

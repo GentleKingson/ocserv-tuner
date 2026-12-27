@@ -5,8 +5,12 @@ here=$(dirname "$(realpath "$0")")
 out=$PWD/results
 mkdir -p "$out"
 : "${DIST:?missing target distribution}"
-[[ $ARCH == amd64 && ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
-qemu=(qemu-system-x86_64)
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+case $ARCH in
+    amd64) qemu=(qemu-system-x86_64) ;;
+    arm64) qemu=(qemu-system-aarch64 -machine virt -bios /usr/share/AAVMF/AAVMF_CODE.fd) ;;
+    *) echo "Unsupported guest architecture: $ARCH" >&2; exit 1 ;;
+esac
 if [[ $# == 0 ]]; then
     echo INFRA_ERROR > "$out/status"
     accel=tcg
@@ -25,6 +29,8 @@ if [[ $accel == kvm ]]; then
     boot=180 service=30 connect=30 cpu=host
 else
     boot=600 service=120 connect=90 cpu=max
+    # Emulating optional extensions can exceed systemd boot deadlines.
+    if [[ $ARCH == arm64 ]]; then cpu=max,pauth=off,sve=off; fi
 fi
 export connect
 opts=(-i key -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=hosts)

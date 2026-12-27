@@ -17,11 +17,10 @@ import (
 
 func pack(name, version string, p installer.Platform) ([]byte, error) {
 	binary := "ocserv-tuner"
-	file := binary
 	if p.Role == "client" {
 		binary += "-client"
-		file = binary + "-" + p.OS + "-" + p.Arch
 	}
+	file := binary + "-" + p.OS + "-" + p.Arch
 	if p.OS == "windows" {
 		binary += ".exe"
 		file += ".exe"
@@ -58,7 +57,7 @@ func pack(name, version string, p installer.Platform) ([]byte, error) {
 		return nil, e
 	}
 	if p.Role == "server" {
-		if e = add("SCHEMA", []byte("1 "+version+" linux amd64\n"), 0644); e != nil {
+		if e = add("SCHEMA", []byte("1 "+version+" linux "+p.Arch+"\n"), 0644); e != nil {
 			return nil, e
 		}
 		paths, e := filepath.Glob("packaging/systemd/*.service")
@@ -88,8 +87,7 @@ func build(version string) error {
 		return e
 	}
 	var sums bytes.Buffer
-	var server []byte
-	var asset string
+	servers := map[string][]byte{}
 	seen := map[string]bool{}
 	for _, p := range installer.Platforms {
 		name, e := installer.AssetName(version, p.Role, p.OS, p.Arch)
@@ -108,12 +106,11 @@ func build(version string) error {
 			return e
 		}
 		if p.Role == "server" {
-			server = data
-			asset = name
+			servers[name] = data
 		}
 		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(data), name)
 	}
-	if len(seen) != 5 {
+	if len(seen) != 7 || len(servers) != 2 {
 		return fmt.Errorf("incomplete matrix")
 	}
 	pub, key, e := ed25519.GenerateKey(rand.Reader)
@@ -121,14 +118,16 @@ func build(version string) error {
 		return e
 	}
 	sig := ed25519.Sign(key, sums.Bytes())
-	if e = installer.VerifyUpdate(pub, sums.Bytes(), sig, asset, bytes.NewReader(server)); e != nil {
-		return e
+	for asset, server := range servers {
+		if e = installer.VerifyUpdate(pub, sums.Bytes(), sig, asset, bytes.NewReader(server)); e != nil {
+			return e
+		}
+		server[0] ^= 1
+		if installer.VerifyUpdate(pub, sums.Bytes(), sig, asset, bytes.NewReader(server)) == nil {
+			return fmt.Errorf("tampered archive accepted: %s", asset)
+		}
 	}
-	server[0] ^= 1
-	if installer.VerifyUpdate(pub, sums.Bytes(), sig, asset, bytes.NewReader(server)) == nil {
-		return fmt.Errorf("tampered archive accepted")
-	}
-	fmt.Println("Verified five archives and rejected modified server copy")
+	fmt.Println("Verified both server archives and rejected modified copies")
 	return os.WriteFile("dist/SHA256SUMS", sums.Bytes(), 0644)
 }
 func main() {

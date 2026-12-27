@@ -2,7 +2,7 @@
 
 [English](README.en.md) · [v0.1.2 版本说明](docs/v0.1.2.md) · [v0.1.1 版本说明](docs/v0.1.1.md) · [v0.1.0 版本说明](docs/v0.1.0.md) · [Apache-2.0 许可证](LICENSE)
 
-通过一个 Go CLI 检查 ocserv、Linux 网络和 VPN 实际表现。先诊断、预览，再明确授权变更。服务端面向 Debian 12/13、Ubuntu 22.04/24.04/26.04 x64。客户端面向 Linux 和 Windows x64、macOS x64 和 ARM64。
+通过一个 Go CLI 检查 ocserv、Linux 网络和 VPN 实际表现。先诊断、预览，再明确授权变更。服务端面向 Debian 12/13、Ubuntu 22.04/24.04/26.04 的 x64 和 ARM64。客户端支持 Linux 和 macOS 的 x64、ARM64，以及 Windows x64。
 
 ## 本地构建
 
@@ -15,7 +15,9 @@ build/ocserv-tuner diagnose --quick
 build/ocserv-tuner plan --mode balanced
 ```
 
-末两条在 Linux x64 运行。从签名版本首次安装工具时，先从独立可信渠道获取安装脚本和 Ed25519 公钥，再执行 `sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem`。脚本仅安装工具。需要受保护调优时，按[恢复手册](docs/recovery.md)部署服务单元。
+`make build` 默认按本机架构构建 Linux 服务端，也可用 `make build GOARCH=arm64` 交叉编译。末两条在 Linux x64 或 ARM64 运行。
+
+从签名版本首次安装工具时，先从独立可信渠道获取安装脚本和 Ed25519 公钥，再执行 `sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem`。脚本自动选择本机架构，仅安装工具。需要受保护调优时，按[恢复手册](docs/recovery.md)部署服务单元。
 
 ## 安装或接管 ocserv
 

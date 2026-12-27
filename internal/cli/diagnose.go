@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -36,11 +35,11 @@ func diagnoseWithPath(ctx context.Context, o CollectOptions, path *system.Path) 
 		}
 		defer f.Close()
 		s, err = system.Decode(f)
-	} else if path != nil && o.Root == "" && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") {
+	} else if path != nil && o.Root == "" && !system.SupportedServer {
 		s = system.Snapshot{Schema: 1, Start: time.Now().UTC(), End: time.Now().UTC()}
 	} else {
-		if o.Root == "" && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") {
-			return report.Envelope{}, fmt.Errorf("live: linux/amd64; --replay FILE")
+		if o.Root == "" && !system.SupportedServer {
+			return report.Envelope{}, fmt.Errorf("live: linux/amd64 or linux/arm64; --replay FILE")
 		}
 		s, err = Collect(ctx, o)
 	}

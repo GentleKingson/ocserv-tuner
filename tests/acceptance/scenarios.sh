@@ -1,7 +1,7 @@
 #!/bin/bash
 # Sourced by vm.sh, running in a private temporary directory.
 tuner=/usr/local/sbin/ocserv-tuner
-client_bin=$out/../build/ocserv-tuner-client-linux-amd64
+client_bin=$out/../build/ocserv-tuner-client-linux-$ARCH
 server_bin=$out/../build/ocserv-tuner
 echo "$current" | sha256sum | cut -d' ' -f1 > "$out/boot.before"
 probe_session() {

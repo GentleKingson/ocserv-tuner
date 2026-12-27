@@ -300,7 +300,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 				code = Timeout
 			} else if o.Replay != "" {
 				code = BadConfig
-			} else if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+			} else if !system.SupportedServer {
 				code = Unsupported
 			}
 			return fail(code, err)

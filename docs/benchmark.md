@@ -1,6 +1,6 @@
 # 跨平台 VPN 测速
 
-服务端仅支持 Linux x64。运行 make clients 构建 Linux x64、Windows x64、macOS x64 和 ARM64 客户端。先用 OpenConnect 连接 VPN。测速工具不接收 VPN 登录密码，也不会改路由或 DNS。
+服务端支持 Linux x64 和 ARM64。运行 `make clients` 构建 Linux 和 macOS 的 x64、ARM64 客户端，以及 Windows x64 客户端。Linux ARM64 客户端位于 `build/ocserv-tuner-client-linux-arm64`。先用 OpenConnect 连接 VPN。测速工具不接收 VPN 登录密码，也不会改路由或 DNS。
 
 ## 在受控网络测试
 

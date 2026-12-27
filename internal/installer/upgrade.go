@@ -7,6 +7,7 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -183,7 +184,11 @@ func checkTarget(ctx context.Context, p PackagePlan, config string) error {
 		return e
 	}
 	exe := filepath.Join(temp, "usr/sbin/ocserv")
-	libs := temp + "/usr/lib/x86_64-linux-gnu:" + temp + "/lib/x86_64-linux-gnu"
+	multiarch := "x86_64-linux-gnu"
+	if runtime.GOARCH == "arm64" {
+		multiarch = "aarch64-linux-gnu"
+	}
+	libs := temp + "/usr/lib/" + multiarch + ":" + temp + "/lib/" + multiarch
 	if _, e = system.Exec(ctx, "env", "LD_LIBRARY_PATH="+libs, exe, "--test-config", "--config", config); e != nil {
 		return fmt.Errorf("target binary cannot validate retained config: %w", e)
 	}
