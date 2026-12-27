@@ -26,8 +26,11 @@ for _ in {1..20}; do
     sleep 1
 done
 ip -n "$machine" route show default | grep tap0
-rm -f "$root/etc/resolv.conf"
-echo 'nameserver 10.0.2.3' >"$root/etc/resolv.conf"
+configure_dns() {
+    rm -f "$root/etc/resolv.conf"
+    echo 'nameserver 10.0.2.3' >"$root/etc/resolv.conf"
+}
+configure_dns
 spawn=(systemd-nspawn -D "$root" -M "$machine" --network-namespace-path="$namespace" --resolv-conf=off)
 "${spawn[@]}" --register=no /bin/bash -ec '
     export DEBIAN_FRONTEND=noninteractive
@@ -36,6 +39,8 @@ spawn=(systemd-nspawn -D "$root" -M "$machine" --network-namespace-path="$namesp
     rm -f /usr/sbin/policy-rc.d
     systemctl mask apt-daily.timer apt-daily-upgrade.timer
 '
+# Jammy's systemd postinst replaces resolv.conf with a link into transient /run.
+configure_dns
 dir=$root/home/tester
 mkdir -m 700 "$dir"
 cp build/ocserv-tuner packaging/systemd/*.service "$here/guest.sh" build/pkg/package.deb "$dir/"
