@@ -1,62 +1,83 @@
 # ocserv-tuner
 
-[English](README.en.md) · [v0.1.2 版本说明](docs/v0.1.2.md) · [v0.1.1 版本说明](docs/v0.1.1.md) · [v0.1.0 版本说明](docs/v0.1.0.md) · [Apache-2.0 许可证](LICENSE)
+[English](README.en.md) · [下载最新版](https://github.com/GentleKingson/ocserv-tuner/releases/latest) · [客户端测速](docs/benchmark.md) · [故障恢复](docs/recovery.md) · [Apache-2.0](LICENSE)
 
-通过一个 Go CLI 检查 ocserv、Linux 网络和 VPN 实际表现。先诊断、预览，再明确授权变更。服务端面向 Debian 12/13、Ubuntu 22.04/24.04/26.04 的 x64 和 ARM64。客户端支持 Linux 和 macOS 的 x64、ARM64，以及 Windows x64。
+ocserv-tuner 是管理 OpenConnect VPN 服务器的命令行工具。可以用它安装和升级 ocserv、检查 Linux 网络配置，也可以配合测速客户端比较调优前后的吞吐和延迟。
 
-## 本地构建
+## 已经在用 ocserv？
 
-使用 go.mod 指定的 Go 版本和 Make。构建不安装系统依赖。
+先在服务器上运行这两条命令。第一条检查当前配置，第二条列出建议和原因，都不会修改系统。
 
 ```sh
-make check
-make build clients
-build/ocserv-tuner diagnose --quick
-build/ocserv-tuner plan --mode balanced
+ocserv-tuner diagnose --quick
+ocserv-tuner plan --mode balanced
 ```
 
-`make build` 默认按本机架构构建 Linux 服务端，也可用 `make build GOARCH=arm64` 交叉编译。末两条在 Linux x64 或 ARM64 运行。
+查看[调优选项](docs/tuning.md)。应用变更前，按[恢复手册](docs/recovery.md)配置回滚服务，并保留一条不依赖 VPN 的管理通道。
 
-从签名版本首次安装工具时，先从独立可信渠道获取安装脚本和 Ed25519 公钥，再执行 `sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem`。脚本自动选择本机架构，仅安装工具。需要受保护调优时，按[恢复手册](docs/recovery.md)部署服务单元。
+## 安装工具
+
+服务端支持 Debian 12/13 和 Ubuntu 22.04/24.04/26.04（x64、ARM64）。测速客户端支持 Linux 和 macOS（x64、ARM64），以及 Windows x64。
+
+首次安装时，从独立可信渠道取得[安装脚本](scripts/install.sh)和 Ed25519 公钥。将 `vX.Y.Z` 换成下载页上的版本标签，公钥路径换成本机路径：
+
+```sh
+sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem
+```
+
+脚本按本机架构下载并验签，只安装 `ocserv-tuner`。已安装的工具用 `sudo ocserv-tuner update --check` 检查更新，确认后运行 `sudo ocserv-tuner update --yes`。
+
+## 安装和升级 ocserv
+
+```sh
+sudo ocserv-tuner install --lang zh-CN
+```
+
+向导默认从 [ocserv-pkg](https://github.com/GentleKingson/ocserv-pkg) 下载正式包。要使用系统软件源，加 `--source apt`。已有实例时，`install` 默认只列出受影响的配置。工具不会改动转发、NAT 或防火墙规则。
+
+升级 ocserv 用 `upgrade`，升级工具本身用 `update`。先检查可用版本，安排好停机时间后再允许重启：
+
+```sh
+sudo ocserv-tuner upgrade --check
+sudo ocserv-tuner upgrade --allow-restart --yes
+```
+
+<details>
+<summary>离线安装、认证和已有实例</summary>
+
+- 离线安装前先装好依赖。下列命令会以 root 身份执行包内的维护脚本，只用于可信的本地包：
+
+  ```sh
+  sudo ocserv-tuner install --file /srv/ocserv.deb --trust-local --offline --yes
+  ```
+
+- 默认使用 `plain` 认证。用 `--account` 指定首个用户名，`ocpasswd` 在终端读取密码。已有账户文件会保留。
+- 使用证书认证时，`--ca` 指定客户端 CA。服务器证书默认用系统根证书验证，私有 CA 用 `--server-ca` 指定。其他认证方式可用 `--ca` 指定服务器 CA。
+- 缺少域名、证书或 DNS 时，安装停在 `CONFIG_PENDING`。补齐参数后用 `install --resume` 继续。`--start` 启动服务，`--enable` 设置开机启动。启动失败后重试时，要再次传入原来的选项和 `--yes`。
+- 用 `install --manage --service ocserv.service --yes` 保存现有实例的配置基线。升级沿用原渠道；切换前可用 `migrate --to ocserv-pkg --dry-run` 预览。升级本地包需重新指定 `--file` 和 `--trust-local`。
+- `uninstall --yes` 保留 ocserv、账户、配置和已确认的调优。卸载前检查是否还有服务依赖工具的执行文件。
+
+</details>
 
 ## 服务端自动调流（实验性）
 
-默认关闭。服务端根据现有流量判断哪些隧道需要限速，不主动测速，也不用填写出口带宽。先在运行 ocserv 的主机上查看判断结果，以下命令不会修改队列：
+默认关闭。服务端根据隧道的实际流量判断是否需要限速，不主动测速，无需填写出口带宽或修改客户端。以下命令只观察，不改队列：
 
 ```sh
 sudo ocserv-tuner autotune observe --watch 8s
 ```
 
-仅在隔离环境试用自动限速。启动 [ocserv-tuner-autotune.service](packaging/systemd/ocserv-tuner-autotune.service) 后，服务就有权修改队列。在 ocserv 的 `connect-script` 中保留原有访问检查，只在允许连接的分支末尾执行 `exec /usr/local/sbin/ocserv-tuner autotune connect`。服务会在新连接建立时尝试安装 CAKE，对未安装 CAKE 的隧道只做观察。
+仅在隔离环境试用自动限速。启动 [ocserv-tuner-autotune.service](packaging/systemd/ocserv-tuner-autotune.service) 即授权服务修改队列。在 ocserv 的 `connect-script` 中保留原有访问检查，只在允许连接的分支末尾执行 `exec /usr/local/sbin/ocserv-tuner autotune connect`。服务会尝试为新隧道安装 CAKE，未成功安装的隧道只做观察。
 
-用 `sudo ocserv-tuner autotune status` 查看当前状态。停止服务时，工具会解除自己设置的限速，保留 CAKE 队列。
+用 `sudo ocserv-tuner autotune status` 查看状态。停止服务会解除工具设置的限速，保留 CAKE 队列。
 
-## 安装或接管 ocserv
+## 从源码构建
 
-在有独立管理通道的主机上操作。使用现有系统 APT 索引和软件源。默认下载 [ocserv-pkg](https://github.com/GentleKingson/ocserv-pkg) 正式包，用同一版本清单校验完整性。发行版包使用 --source apt。不会添加 APT 源。
-
-```sh
-sudo ocserv-tuner install --lang zh-CN --advanced
-sudo ocserv-tuner install --dry-run --version 1.6.1
-sudo ocserv-tuner install --file /srv/ocserv.deb --trust-local --offline --yes
-sudo ocserv-tuner install --resume --domain vpn.example.org --cert /etc/vpn/fullchain.pem --key /etc/vpn/key.pem --auth pam --pool 10.77.0.0/24 --dns 10.1.0.53 --routes 10.1.0.0/16 --start --yes
-```
-
-以上为不同入口。向导默认快速模式，--advanced 增加端口和 IPv6 提示。无人值守时使用 --non-interactive 或 --json，写入需要 --yes。离线模式需要事先安装依赖，第三方 deb 的维护脚本仍拥有主机权限。证书、域名或 DNS 未齐时保持 CONFIG_PENDING。默认 plain，首账户通过 --account 指定，由 ocpasswd 在终端读取密码。已有账户文件保留。证书认证时，--ca 指定客户端 CA，服务器证书默认使用系统根，可用 --server-ca 指定服务器私有 CA。其他认证方式仍支持 --ca 作为服务器私有 CA。写入后启动或自启失败时，用 install --resume --yes 重复原先授权的 --start 或 --enable。--enable 独立授权开机启动。先用真实客户端验证分流或全隧道目标，--network-verified 仅记录操作者确认。工具不会配置 NAT、转发或防火墙。
-
-已有实例运行 install 只读列出影响范围。安装记录与当前版本匹配时标记 verified，外部重装相同版本仍需人工核实。使用 `install --manage --service ocserv.service --yes` 保存所选配置基线。升级和迁移都需要单独授权。
+安装 Make 和 [go.mod](go.mod) 指定的 Go 版本，在仓库根目录运行：
 
 ```sh
-sudo ocserv-tuner upgrade --check
-sudo ocserv-tuner upgrade --version 1.6.1 --download-only
-sudo ocserv-tuner migrate --to ocserv-pkg --dry-run
-sudo ocserv-tuner upgrade --allow-restart --yes
+make check
+make build clients
 ```
 
-升级保持原渠道。本地包需重新指定 --file 和 --trust-local。共享包或自定义实例先人工处理。--allow-dependencies 允许预演中额外的依赖升级。工具自身通过 update --check 和 update --yes 验签更新。uninstall --yes 保留 ocserv、账户、配置、已确认调优和历史。仍依赖工具的服务需保留执行组件或先恢复。见[恢复手册](docs/recovery.md)。
-
-## 后续操作
-
-- [调优策略和资源限制](docs/tuning.md)
-- [客户端测速及结果比较](docs/benchmark.md)
-- [构建、验收和签名](MAINTAINING.md)
+产物在 `build/` 下。交叉编译 ARM64 服务端用 `make build GOARCH=arm64`。打包和签名见[维护手册](MAINTAINING.md)。
