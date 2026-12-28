@@ -35,6 +35,9 @@ func (q QueueImage) Value() string {
 		return fmt.Sprintf("fq maxrate %d", q.Options["maxrate"])
 	}
 	if q.Kind == "cake" {
+		if rate, ok := q.Options["bandwidth"]; ok && rate == 0 {
+			return "cake unlimited"
+		}
 		return fmt.Sprintf("cake %d", q.Options["bandwidth"])
 	}
 	return q.Kind
@@ -97,7 +100,8 @@ func Rebuild(q QueueImage) ([][]string, error) {
 		allowed["fq"] = append(allowed["fq"], "maxrate")
 	}
 	keys, ok := allowed[q.Kind]
-	if !ok || q.Kind == "cake" && q.Options["bandwidth"] == 0 {
+	_, hasRate := q.Options["bandwidth"]
+	if !ok || q.Kind == "cake" && !hasRate {
 		return nil, fmt.Errorf("unsupported queue")
 	}
 	for k := range q.Options {
@@ -109,6 +113,10 @@ func Rebuild(q QueueImage) ([][]string, error) {
 		n, ok := q.Options[k]
 		if !ok {
 			continue
+		}
+		if q.Tunnel && k == "bandwidth" && n == 0 {
+			args[1] = "change"
+			return [][]string{append(args, "unlimited")}, nil
 		}
 		if k == "ecn" && n <= 1 {
 			args = append(args, []string{"noecn", "ecn"}[n])
@@ -255,6 +263,11 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 		return q, fmt.Errorf("queue has dependent objects")
 	}
 	for k, b := range rows[0].Options {
+		if q.Tunnel && q.Kind == "cake" && k == "bandwidth" && string(b) == `"unlimited"` {
+			// Only tc's explicit string maps to the kernel's zero BASE_RATE64.
+			q.Options[k] = 0
+			continue
+		}
 		if q.Tunnel && q.Kind == "fq" {
 			// Some tc JSON keys include a trailing display space.
 			if k == "priomap" || k == "weights" {
@@ -280,7 +293,7 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 			continue
 		}
 		if k == "bandwidth" || k == "maxrate" {
-			if n > ^uint64(0)/8 {
+			if n == 0 || n > ^uint64(0)/8 {
 				return q, fmt.Errorf("invalid rate")
 			}
 			n *= 8
@@ -311,6 +324,54 @@ func checkDefaultCodel(root string) error {
 
 func SetQueue(ctx context.Context, run system.Command, q QueueImage) error {
 	return SetQueueIfAt(ctx, run, q, nil, "/")
+}
+
+// PrepareCAKEAt is the only creation path for an unlimited TUN root. Check
+// both directions and the queue itself immediately before the exclusive add.
+func (send NetlinkSend) PrepareCAKEAt(ctx context.Context, run system.Command, q QueueImage, root string) error {
+	if _, err := Rebuild(q); err != nil || !q.Tunnel || q.Value() != "cake unlimited" {
+		return fmt.Errorf("invalid CAKE template")
+	}
+	before, err := ReadQueueAt(ctx, run, q.Device, root)
+	if err != nil {
+		return err
+	}
+	if !before.SameDevice(q) || before.Kind != "fq_codel" || before.Handle != "0:" {
+		return fmt.Errorf("expected implicit fq_codel")
+	}
+	raw, err := run(ctx, "tc", "-j", "-s", "qdisc", "show", "dev", q.Device)
+	if err != nil {
+		return err
+	}
+	var rows []struct {
+		Root                          bool
+		Kind, Handle                  string
+		Packets, Bytes, Backlog, Qlen *uint64
+	}
+	if json.Unmarshal(raw, &rows) != nil || len(rows) != 1 || !rows[0].Root || rows[0].Kind != before.Kind || rows[0].Handle != before.Handle {
+		return fmt.Errorf("unknown queue statistics")
+	}
+	for _, n := range []*uint64{rows[0].Packets, rows[0].Bytes, rows[0].Backlog, rows[0].Qlen} {
+		if n == nil || *n != 0 {
+			return fmt.Errorf("expected unused queue")
+		}
+	}
+	for _, key := range []string{"rx_packets", "tx_packets", "rx_bytes", "tx_bytes"} {
+		if v, err := system.Read(filepath.Join(root, "sys/class/net", q.Device, "statistics", key)); err != nil || v != "0" {
+			return fmt.Errorf("cannot confirm zero %s", key)
+		}
+	}
+	if id, err := tunnelIdentity(root, q.Device, q.Index); err != nil || id != q.Identity {
+		return fmt.Errorf("tunnel changed")
+	}
+	msg, err := buildQueueRequest(q, &before, true)
+	if err != nil {
+		return err
+	}
+	if send == nil {
+		send = sendQueue
+	}
+	return send(ctx, msg)
 }
 
 func SetQueueIfAt(ctx context.Context, run system.Command, q QueueImage, before *QueueImage, root string) error {

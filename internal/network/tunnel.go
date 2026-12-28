@@ -25,6 +25,14 @@ func TunnelLink(device string) (int, string, error) {
 	return link.Index, identity, err
 }
 
+// TunnelIdentityAt checks the link lifetime without spawning ip or tc.
+func TunnelIdentityAt(root, dev string, index int) (string, error) {
+	if filepath.Base(dev) != dev || dev == "." || dev == ".." || dev == "/" || index <= 0 {
+		return "", fmt.Errorf("invalid tunnel")
+	}
+	return tunnelIdentity(root, dev, index)
+}
+
 func tunnelIdentity(root, dev string, index int) (string, error) {
 	ns, err := os.Readlink(filepath.Join(root, "proc/self/ns/net"))
 	if err != nil {

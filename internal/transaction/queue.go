@@ -84,6 +84,9 @@ func (a Adapter) queue(ctx context.Context, op tuning.Operation, persistent bool
 		if e != nil {
 			return en, e
 		}
+		if n == 0 {
+			return en, ErrAuthorization
+		}
 		next.Options["bandwidth"] = n
 	}
 	if _, e = network.Rebuild(next); e != nil {
@@ -150,13 +153,19 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 	if e != nil {
 		return e
 	}
-	// Only Undo may follow a renegotiated MTU. The installed trial root
-	// must still match the journal.
+	// A connection-prepared CAKE root outlives MTU negotiation. Compare at
+	// today's MTU without changing the journal's original implicit image.
+	if en.AutoStage == "prepared" && (phase == Verify || phase == Trial) {
+		before, desired := *en.Queue, *en.Desired
+		before.MTU, desired.MTU = q.MTU, q.MTU
+		en.Queue, en.Desired = &before, &desired
+	}
+	// Ordinary trials may only follow a renegotiated MTU during Undo.
 	explicit := en.Queue.Kind == "fq" && en.Queue.Handle != "" && en.Queue.Handle != "0:" && en.Queue.Handle == en.Desired.Handle
 	if phase == Undo && en.Queue.Tunnel && (en.Desired.Kind == "fq" && (explicit || implicit) || en.Desired.Kind == "cake" && implicit) {
 		original, desired := *en.Queue, *en.Desired
 		original.MTU, desired.MTU = q.MTU, q.MTU
-		if desired.Kind == "cake" && en.PreviousRate != 0 && q.Options["bandwidth"] == en.PreviousRate {
+		if desired.Kind == "cake" && (en.PreviousRate != 0 || en.PreviousUnlimited) && q.Options["bandwidth"] == en.PreviousRate {
 			desired.Options = map[string]uint64{"bandwidth": en.PreviousRate}
 		}
 		if implicit {
@@ -305,20 +314,15 @@ func (s *Store) AdjustCAKE(ctx context.Context, id ID, rate uint64) error {
 }
 
 func (s *Store) ReapplyQueue(ctx context.Context) error {
-	r, e := s.Active()
-	if e != nil {
-		return e
-	}
-	if r.ID != "" {
-		return ErrBusy
-	}
-	img, e := Capture(filepath.Join(s.Root, "queue.json"))
-	if e != nil || !img.Exists {
-		return e
-	}
-	var q network.QueueImage
-	if json.Unmarshal(img.Data, &q) != nil || q.Tunnel {
-		return ErrIntegrity
-	}
-	return network.SetQueue(ctx, system.Exec, q)
+	return s.Maintenance(func() error {
+		img, e := Capture(filepath.Join(s.Root, "queue.json"))
+		if e != nil || !img.Exists {
+			return e
+		}
+		var q network.QueueImage
+		if json.Unmarshal(img.Data, &q) != nil || q.Tunnel {
+			return ErrIntegrity
+		}
+		return network.SetQueue(ctx, system.Exec, q)
+	})
 }

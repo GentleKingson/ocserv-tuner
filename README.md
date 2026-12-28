@@ -19,6 +19,18 @@ build/ocserv-tuner plan --mode balanced
 
 从签名版本首次安装工具时，先从独立可信渠道获取安装脚本和 Ed25519 公钥，再执行 `sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem`。脚本自动选择本机架构，仅安装工具。需要受保护调优时，按[恢复手册](docs/recovery.md)部署服务单元。
 
+## 服务端自动调流（实验性）
+
+默认关闭。服务端根据现有流量判断哪些隧道需要限速，不主动测速，也不用填写出口带宽。先在运行 ocserv 的主机上查看判断结果，以下命令不会修改队列：
+
+```sh
+sudo ocserv-tuner autotune observe --watch 8s
+```
+
+仅在隔离环境试用自动限速。启动 [ocserv-tuner-autotune.service](packaging/systemd/ocserv-tuner-autotune.service) 后，服务就有权修改队列。在 ocserv 的 `connect-script` 中保留原有访问检查，只在允许连接的分支末尾执行 `exec /usr/local/sbin/ocserv-tuner autotune connect`。服务会在新连接建立时尝试安装 CAKE，对未安装 CAKE 的隧道只做观察。
+
+用 `sudo ocserv-tuner autotune status` 查看当前状态。停止服务时，工具会解除自己设置的限速，保留 CAKE 队列。
+
 ## 安装或接管 ocserv
 
 在有独立管理通道的主机上操作。使用现有系统 APT 索引和软件源。默认下载 [ocserv-pkg](https://github.com/GentleKingson/ocserv-pkg) 正式包，用同一版本清单校验完整性。发行版包使用 --source apt。不会添加 APT 源。

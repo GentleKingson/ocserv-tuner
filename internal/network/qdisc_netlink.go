@@ -30,6 +30,10 @@ const (
 )
 
 func queueRequest(q QueueImage, before *QueueImage) ([]byte, error) {
+	return buildQueueRequest(q, before, false)
+}
+
+func buildQueueRequest(q QueueImage, before *QueueImage, prepare bool) ([]byte, error) {
 	if q.Index <= 0 || q.Index > math.MaxInt32 {
 		return nil, fmt.Errorf("invalid interface index")
 	}
@@ -72,6 +76,9 @@ func queueRequest(q QueueImage, before *QueueImage) ([]byte, error) {
 		case before == nil:
 			return nil, fmt.Errorf("missing expected root")
 		case before.Handle == "0:" && before.Kind == "fq_codel":
+			if q.Kind == "cake" && q.Options["bandwidth"] == 0 && !prepare {
+				return nil, fmt.Errorf("cannot create unlimited CAKE")
+			}
 			flags |= createExclusive
 		case before.Handle != q.Handle || before.Kind != q.Kind:
 			return nil, fmt.Errorf("unexpected trial root")
@@ -86,10 +93,13 @@ func queueRequest(q QueueImage, before *QueueImage) ([]byte, error) {
 			msg = order.AppendUint16(msg, 12)
 			msg = order.AppendUint16(msg, 2)
 			msg = order.AppendUint64(msg, q.Options["bandwidth"]/8)
-			for _, a := range [][2]uint32{{3, 3}, {5, 4}, {7, 100000}, {8, 5000}} {
-				msg = order.AppendUint16(msg, 8)
-				msg = order.AppendUint16(msg, uint16(a[0]))
-				msg = order.AppendUint32(msg, a[1])
+			// A same-handle change only updates the rate, including unlimited (0).
+			if flags&createExclusive != 0 {
+				for _, a := range [][2]uint32{{3, 3}, {5, 4}, {7, 100000}, {8, 5000}} {
+					msg = order.AppendUint16(msg, 8)
+					msg = order.AppendUint16(msg, uint16(a[0]))
+					msg = order.AppendUint32(msg, a[1])
+				}
 			}
 		} else {
 			for _, attr := range []struct {

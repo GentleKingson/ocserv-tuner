@@ -1,0 +1,14 @@
+holdout sg
+# server ns tun addr                 client ns tun addr
+gz   gz-hk   vpns0 10.77.1.1         hk   gz-hk   tun0 10.77.1.2
+gz   gz-dmit vpns0 10.77.2.1         dmit gz-dmit tun0 10.77.2.2
+gz   gz-sg   vpns0 10.77.3.1         sg   gz-sg   tun0 10.77.3.2
+hk   hk-gz   vpns0 10.77.4.1         gz   hk-gz   tun0 10.77.4.2
+hk   hk-dmit vpns0 10.77.5.1         dmit hk-dmit tun0 10.77.5.2
+hk   hk-sg   vpns0 10.77.6.1         sg   hk-sg   tun0 10.77.6.2
+dmit dmit-gz vpns0 10.77.7.1         gz   dmit-gz tun0 10.77.7.2
+dmit dmit-hk vpns0 10.77.8.1         hk   dmit-hk tun0 10.77.8.2
+dmit dmit-sg vpns0 10.77.9.1         sg   dmit-sg tun0 10.77.9.2
+sg   sg-gz   vpns0 10.77.10.1        gz   sg-gz   tun0 10.77.10.2
+sg   sg-hk   vpns0 10.77.11.1        hk   sg-hk   tun0 10.77.11.2
+sg   sg-dmit vpns0 10.77.12.1        dmit sg-dmit tun0 10.77.12.2

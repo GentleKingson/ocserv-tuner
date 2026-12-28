@@ -14,22 +14,31 @@ import (
 var ErrBusy = errors.New("active transaction")
 
 func withLock(path string, nonblock bool, fn func() error) error {
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	f, e := acquireLock(path, nonblock)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
+	return fn()
+}
+
+func acquireLock(path string, nonblock bool) (*os.File, error) {
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if e != nil {
+		return nil, e
+	}
 	flags := syscall.LOCK_EX
 	if nonblock {
 		flags |= syscall.LOCK_NB
 	}
 	if e = syscall.Flock(int(f.Fd()), flags); e != nil {
+		f.Close()
 		if errors.Is(e, syscall.EWOULDBLOCK) {
-			return ErrBusy
+			return nil, ErrBusy
 		}
-		return e
+		return nil, e
 	}
-	return fn()
+	return f, nil
 }
 func (s *Store) exclusive(id ID, fn func() error) error {
 	if !validID(id) {
@@ -61,6 +70,9 @@ func (s *Store) Claim(kind string) (ID, error) {
 	id := NewID("tx")
 	e := withLock(s.lockPath, false, func() error {
 		if e := s.packageReady(); e != nil {
+			return e
+		}
+		if e := s.autoIdle(); e != nil {
 			return e
 		}
 		if current, e := s.Active(); e != nil {

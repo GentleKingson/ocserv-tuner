@@ -17,6 +17,18 @@ build/ocserv-tuner plan --mode balanced
 
 For signed releases, obtain the installation script and Ed25519 public key through an independent trusted channel. Run `sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem`. This installs the CLI only. Set up the [recovery units](docs/recovery.md) before making tuning changes. Keep a separate SSH session or console available.
 
+## Server-side autotuning (experimental)
+
+Autotuning is off by default. The server uses existing traffic to decide which tunnels to limit. It doesn't run speed tests or require a bandwidth setting. Preview decisions on the ocserv host without changing any queues:
+
+```sh
+sudo ocserv-tuner autotune observe --watch 8s
+```
+
+Try automatic rate limits only in an isolated environment. Starting [ocserv-tuner-autotune.service](packaging/systemd/ocserv-tuner-autotune.service) authorizes queue changes. Keep the access checks in your ocserv `connect-script`. Run `exec /usr/local/sbin/ocserv-tuner autotune connect` as the last step only after the script allows the connection. The service tries to install CAKE on each new tunnel and only observes tunnels it hasn't prepared.
+
+Run `sudo ocserv-tuner autotune status` to check the current settings. Stopping the service removes its rate limits and leaves the CAKE queues in place.
+
 ## Install and maintain ocserv
 
 Run `sudo ocserv-tuner install` for the quick wizard or add --advanced for port and IPv6 prompts. The default channel uses [ocserv-pkg](https://github.com/GentleKingson/ocserv-pkg) with checksums from the same tag. Use --source apt for the distribution candidate. The CLI uses existing repositories and indexes.

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -38,6 +39,21 @@ func TestAncestorLimit(t *testing.T) {
 		}
 	}
 	child := "sys/fs/cgroup/parent/child/"
+	put("proc/pressure/memory", "some avg10=1.10 avg60=0.09 total=451\nfull avg10=0.00 total=3")
+	put(child+"memory.pressure", "some avg10=0.00 total=23")
+	put(child+"memory.events.local", "high 0\nmax 0\noom 0\noom_kill 0")
+	put("sys/fs/cgroup/parent/memory.events", "high 8\nmax 2\noom 1\noom_kill 1")
+	put("sys/fs/cgroup/parent/memory.events.local", "high 4\nmax 1\noom 0\noom_kill 0")
+	put("sys/fs/cgroup/parent/memory.high", "123")
+	put(child+"memory.max", "805306369")
+	live, err := HostResources(t.Context(), root)
+	if err != nil || live.Headroom.Value != 0 || live.Gauges["hard_headroom_bytes"].Value != 1 || live.Gauges["memory_pressure_us"].Value != 451 || live.Gauges["service_pressure_us"].Value != 23 {
+		t.Fatal(live, err)
+	}
+	if v := live.Gauges["events/sys/fs/cgroup/parent/oom"]; v.Status != "valid" || v.Value != 0 {
+		t.Fatal(v)
+	}
+	put(child+"memory.max", "max")
 	if err := os.Remove(filepath.Join(root, child, "cpu.max")); err != nil {
 		t.Fatal(err)
 	}
@@ -51,8 +67,34 @@ func TestAncestorLimit(t *testing.T) {
 	if h, err := Host(t.Context(), root); err != nil || h.CPUQuota.Status != "unsupported" {
 		t.Fatal(h.CPUQuota, err)
 	}
+	put("sys/fs/cgroup/parent/memory.high", "1073741824")
+	for _, name := range []string{"memory.high", "memory.max", "memory.current"} {
+		if err := os.Remove(filepath.Join(root, child, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h, err := Host(t.Context(), root); err != nil || h.Headroom.Status == "valid" {
+		t.Fatal(h.Headroom, err)
+	}
+	put(child+"cgroup.controllers", "pids\n")
+	if h, err := Host(t.Context(), root); err != nil || h.Headroom.Status != "valid" || h.Headroom.Value != 256<<20 {
+		t.Fatal(h.Headroom, err)
+	}
 	if Missing[uint64]("file", os.ErrPermission).Status != "unavailable" {
 		t.Fatal("denied")
+	}
+}
+
+func TestPSIFallback(t *testing.T) {
+	for _, err := range []error{syscall.EOPNOTSUPP, os.ErrNotExist} {
+		if pressure("", err).Status != "unsupported" {
+			t.Fatal(err)
+		}
+	}
+	for _, err := range []error{os.ErrPermission, nil} {
+		if v := pressure("some total=-1", err); v.Status == "unsupported" || v.Status == "valid" {
+			t.Fatal(v)
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const SupportedServer = runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")
@@ -56,13 +57,16 @@ func countCPU(spec string) (float64, error) {
 }
 
 func Host(ctx context.Context, root string) (HostInfo, error) {
-	h := HostInfo{Arch: runtime.GOARCH, Gauges: map[string]Measurement[uint64]{}}
-	read := func(path string) (string, error) { return Read(filepath.Join(root, path)) }
-	osInfo, err := read("etc/os-release")
+	h, err := hostResources(ctx, root, false)
+	if err != nil {
+		return h, err
+	}
+	h.Arch = runtime.GOARCH
+	osInfo, err := Read(filepath.Join(root, "etc/os-release"))
 	if err == nil {
 		h.OS = strings.Trim(field(osInfo, "PRETTY_NAME="), "\"")
 	}
-	kernel, err := read("proc/sys/kernel/osrelease")
+	kernel, err := Read(filepath.Join(root, "proc/sys/kernel/osrelease"))
 	if err == nil {
 		h.Kernel = kernel
 	}
@@ -75,6 +79,29 @@ func Host(ctx context.Context, root string) (HostInfo, error) {
 			h.Virtualization = Missing[string]("systemd-detect-virt", e)
 		}
 	}
+	return h, ctx.Err()
+}
+
+// HostResources reads live limits without launching hardware discovery on each sample.
+func HostResources(ctx context.Context, root string) (HostInfo, error) {
+	return hostResources(ctx, root, true)
+}
+
+func pressure(raw string, err error) Measurement[uint64] {
+	if errors.Is(err, syscall.EOPNOTSUPP) {
+		return Measurement[uint64]{Source: "psi", Status: "unsupported", Reason: err.Error()}
+	}
+	for v := range strings.FieldsSeq(field(raw, "some ")) {
+		if total, ok := strings.CutPrefix(v, "total="); ok {
+			return number("psi", total, err)
+		}
+	}
+	return number("psi", "", err)
+}
+
+func hostResources(ctx context.Context, root string, live bool) (HostInfo, error) {
+	h := HostInfo{Gauges: map[string]Measurement[uint64]{}}
+	read := func(path string) (string, error) { return Read(filepath.Join(root, path)) }
 	mem, err := read("proc/meminfo")
 	for _, key := range []string{"MemAvailable", "MemTotal", "SwapTotal", "SwapFree"} {
 		s := strings.TrimSpace(strings.TrimSuffix(field(mem, key+":"), "kB"))
@@ -94,15 +121,10 @@ func Host(ctx context.Context, root string) (HostInfo, error) {
 		h.CPUQuota = Valid("affinity", cpus)
 	}
 	for _, k := range []string{"cpu", "memory", "io"} {
-		raw, err := read("proc/pressure/" + k)
-		fields := strings.Fields(field(raw, "some "))
-		value := ""
-		for _, v := range fields {
-			if strings.HasPrefix(v, "total=") {
-				value = v[6:]
-			}
-		}
-		h.Gauges[k+"_pressure_us"] = number("psi", value, err)
+		h.Gauges[k+"_pressure_us"] = pressure(read("proc/pressure/" + k))
+	}
+	if live {
+		h.Gauges["hard_headroom_bytes"] = h.Headroom
 	}
 	groups, err := read("proc/self/cgroup")
 	path := field(groups, "0::")
@@ -118,11 +140,30 @@ func Host(ctx context.Context, root string) (HostInfo, error) {
 		dir := filepath.Join("sys/fs/cgroup", group)
 		current, err := read(dir + "/memory.current")
 		used := number(dir, current, err)
+		if live && group != "/" && !errors.Is(err, os.ErrNotExist) {
+			// Hierarchical events also include unrelated siblings of this service.
+			raw, e := read(dir + "/memory.events.local")
+			for _, key := range []string{"high", "max", "oom", "oom_kill"} {
+				h.Gauges["events/"+dir+"/"+key] = number(dir, field(raw, key+" "), e)
+			}
+			if group == filepath.Clean(path) {
+				enabled, e := read(dir + "/cgroup.pressure")
+				if e == nil && enabled == "1" || errors.Is(e, os.ErrNotExist) {
+					h.Gauges["service_pressure_us"] = pressure(read(dir + "/memory.pressure"))
+				} else if e != nil || enabled != "0" {
+					h.Gauges["service_pressure_us"] = Missing[uint64](dir, e)
+				}
+			}
+		}
 		for _, key := range []string{"memory.max", "memory.high"} {
 			raw, err := read(dir + "/" + key)
-			// The real cgroup root omits controller limits, a delegated root can have them.
-			if group == "/" && errors.Is(err, os.ErrNotExist) {
-				continue
+			// Missing controller files are normal on kernels without memory
+			// accounting. Still inspect every ancestor for inherited limits.
+			if errors.Is(err, os.ErrNotExist) {
+				controllers, e := read(dir + "/cgroup.controllers")
+				if group == "/" || e == nil && !slices.Contains(strings.Fields(controllers), "memory") {
+					continue
+				}
 			}
 			if raw == "max" && err == nil {
 				continue
@@ -135,6 +176,9 @@ func Host(ctx context.Context, root string) (HostInfo, error) {
 				h.Headroom = limit
 			case h.Headroom.Status == "valid":
 				remaining := limit.Value - min(limit.Value, used.Value)
+				if live && key == "memory.max" && remaining < h.Gauges["hard_headroom_bytes"].Value {
+					h.Gauges["hard_headroom_bytes"] = Valid(dir+"/"+key, remaining)
+				}
 				if remaining < h.Headroom.Value {
 					h.Headroom = Valid(dir+"/"+key, remaining)
 				}

@@ -19,6 +19,15 @@ func (s *Store) packageReady() error {
 // Maintenance shares Claim's lock without entering the tuning recovery journal.
 // dpkg has its own recovery semantics.
 func (s *Store) Maintenance(fn func() error) error {
+	return s.withIdleStore(func() error {
+		if e := s.autoIdle(); e != nil {
+			return e
+		}
+		return fn()
+	})
+}
+
+func (s *Store) withIdleStore(fn func() error) error {
 	return withLock(s.lockPath, true, func() error {
 		if e := s.packageReady(); e != nil {
 			return e

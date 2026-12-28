@@ -1,0 +1,23 @@
+[Unit]
+Description=Passive ocserv tunnel rate controller
+After=ocserv-tuner-recovery.service ocserv-tuner-qdisc.service ocserv.service
+PartOf=ocserv.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/ocserv-tuner autotune run --authorize --service ocserv.service
+ExecStopPost=/usr/local/sbin/ocserv-tuner autotune recover --authorize
+WatchdogSec=15s
+WatchdogSignal=SIGKILL
+TimeoutStartSec=45s
+TimeoutStopSec=90s
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+NoNewPrivileges=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

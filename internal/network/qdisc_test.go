@@ -55,6 +55,21 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTunnelUnlimitedChangeOnly(t *testing.T) {
+	q := QueueImage{Device: "vpns0", Index: 3, Tunnel: true, Identity: "boot/net:[7]/501", Kind: "cake", Handle: "7f01:", Options: map[string]uint64{"bandwidth": 0}, Classes: []byte("[]"), Filters: []byte("[]"), Ingress: []byte("[]")}
+	args, err := Rebuild(q)
+	if err != nil || q.Value() != "cake unlimited" || !reflect.DeepEqual(args, [][]string{{"qdisc", "change", "dev", "vpns0", "root", "handle", "7f01:", "cake", "unlimited"}}) {
+		t.Fatal(args, err)
+	}
+	if _, err := queueRequest(q, &QueueImage{Kind: "fq_codel", Handle: "0:"}); err == nil {
+		t.Fatal("created unlimited CAKE")
+	}
+	delete(q.Options, "bandwidth")
+	if _, err := Rebuild(q); err == nil {
+		t.Fatal("missing bandwidth treated as unlimited")
+	}
+}
+
 func TestTunnelQueueRejectImplicitFQ(t *testing.T) {
 	q := QueueImage{Device: "vpns0", Index: 3, Tunnel: true, Identity: "boot/net:[7]/501", Kind: "fq", Handle: "0:", Options: map[string]uint64{"quantum": 3000}, Classes: []byte("[]"), Filters: []byte("[]"), Ingress: []byte("[]")}
 	if _, err := Rebuild(q); err == nil {

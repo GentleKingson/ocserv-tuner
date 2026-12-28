@@ -11,20 +11,22 @@ import (
 )
 
 type Entry struct {
-	fqTrial        *tuning.Intent // live evidence only, never required for recovery
-	recordUndoMTU  func(uint64) error
-	UndoMTU        uint64 `json:",omitempty"`
-	PreviousRate   uint64 `json:",omitempty"` // possible old CAKE rate until the change is acknowledged
-	Remove         bool
-	Queue, Desired *network.QueueImage
-	Path           string
-	Operation      tuning.Operation
-	Stage          string
-	Error          string
-	Time           time.Time
-	Image          *FileImage
-	Next           []byte
-	Persistent     bool
+	fqTrial           *tuning.Intent // live evidence only, never required for recovery
+	recordUndoMTU     func(uint64) error
+	AutoStage         string `json:",omitempty"` // preinstall intent or acknowledged lifetime ownership
+	UndoMTU           uint64 `json:",omitempty"`
+	PreviousRate      uint64 `json:",omitempty"` // possible old CAKE rate until the change is acknowledged
+	PreviousUnlimited bool   `json:",omitempty"` // distinguish a prior unlimited root from no pending change
+	Remove            bool
+	Queue, Desired    *network.QueueImage
+	Path              string
+	Operation         tuning.Operation
+	Stage             string
+	Error             string
+	Time              time.Time
+	Image             *FileImage
+	Next              []byte
+	Persistent        bool
 }
 
 func (s *Store) dir(id ID) string { return filepath.Join(s.Root, "transactions", string(id)) }

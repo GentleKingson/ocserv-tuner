@@ -175,6 +175,9 @@ func (t txFlags) dispatch(ctx context.Context, cmd string, args []string, s *tra
 			return t.restore(ctx, s, last.ID, false)
 		}
 		if id == "" && cmd == "recover" && len(args) == 0 {
+			if t.boot && s.Root == transaction.DefaultRoot {
+				return env, s.RecoverAuto(ctx)
+			}
 			return env, nil
 		}
 		if id == "" || len(args) > 0 && arg(0) != string(id) {

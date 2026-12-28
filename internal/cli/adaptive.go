@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GentleKingson/ocserv-tuner/internal/autotune"
 	"github.com/GentleKingson/ocserv-tuner/internal/network"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
@@ -126,11 +127,12 @@ func (c *rateControl) next(now outerSample, rate, floor, ceiling uint64) (uint64
 		return rate, nil
 	}
 	delivered := uint64(min(float64(ceiling), float64(now.acked-prev.acked)*8/elapsed.Seconds()))
+	queued, draining := autotune.Backlog(now.unsent, prev.unsent, delivered)
 	switch {
-	case now.unsent > max(4096, delivered/40) && now.unsent < prev.unsent-prev.unsent/4:
+	case draining:
 		// A previous cut is already draining the backlog. Let it work.
 		c.pressure, c.clear = 0, 0
-	case now.unsent > max(4096, delivered/40): // over 200 ms of acknowledged throughput
+	case queued:
 		c.pressure++
 		c.clear = 0
 		if c.pressure >= 2 {

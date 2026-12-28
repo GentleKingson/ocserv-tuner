@@ -1,0 +1,22 @@
+// Optional Linux/BTF diagnostic: bpftrace tun-drops.bt <unique-test-TUN-name>
+// Stop with SIGINT. Times are monotonic; no packet contents are collected.
+BEGIN { printf("ready\n"); }
+
+kprobe:noop_enqueue
+/((struct sk_buff *)arg0)->dev->name == str($1)/
+{
+    @noop[nsecs / 1000000000] = count();
+}
+
+kprobe:qdisc_reset
+/((struct Qdisc *)arg0)->dev_queue->dev->name == str($1)/
+{
+    printf("reset %llu %s\n", nsecs / 1000000, ((struct Qdisc *)arg0)->ops->id);
+}
+
+// Includes tun_net_xmit (FULL_RING). A free alone is not a device drop.
+tracepoint:skb:kfree_skb
+/((struct sk_buff *)args.skbaddr)->dev->name == str($1)/
+{
+    @drop[nsecs / 1000000000, args.reason, ksym(args.location)] = count();
+}

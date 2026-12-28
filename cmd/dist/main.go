@@ -61,8 +61,8 @@ func pack(name, version string, p installer.Platform) ([]byte, error) {
 			return nil, e
 		}
 		paths, e := filepath.Glob("packaging/systemd/*.service")
-		if e != nil || len(paths) != 3 {
-			return nil, fmt.Errorf("missing recovery units")
+		if e != nil || len(paths) != 4 {
+			return nil, fmt.Errorf("missing server units")
 		}
 		for _, path := range paths {
 			b, e := os.ReadFile(path)

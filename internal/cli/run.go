@@ -43,6 +43,8 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		command, args = args[0], args[1:]
 	}
 	switch command {
+	case "autotune":
+		return autoCommand(ctx, args, out, stderr)
 	case "install", "upgrade", "migrate", "update", "uninstall":
 		return packageCommand(ctx, command, args, in, out, stderr)
 	}
@@ -336,6 +338,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	switch {
 	case command == "" || *help:
 		text = msg(zh, "Usage", "用法") + "  ocserv-tuner {version|status|diagnose|plan|apply|confirm|transaction|rollback|restore|recover|snapshot|history|drift|benchmark|install|upgrade|migrate|update|uninstall} [--json] [--lang en|zh-CN]\n  diagnose [--quick | --watch 10m] [--check dtls] [--module host] [--fail-on high]\n  --config FILE --service UNIT --replay FILE --format text|json|markdown --redact\n  --tuner-config FILE --quiet --verbose --debug --non-interactive --no-color"
+		text += "\n  autotune {observe|status|connect|run|recover} [--help]"
 		data = text
 	case command == "version":
 		data = map[string]string{"go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH}
