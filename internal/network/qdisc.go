@@ -131,7 +131,7 @@ func Rebuild(q QueueImage) ([][]string, error) {
 		args = append(args, k, strconv.FormatUint(n, 10)+unit)
 	}
 	if q.Tunnel && q.Kind == "cake" {
-		args = append(args, "besteffort", "flows", "rtt", "200ms")
+		args = append(args, "besteffort", "flows", "rtt", "200ms", "memlimit", "8388608")
 	}
 	if q.Tunnel && q.Kind == "fq" && q.Options["maxrate"] == 0 {
 		// fq retains the previous limit when maxrate is omitted.
@@ -283,6 +283,12 @@ func readQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 			return q, fmt.Errorf("unsupported CAKE option rtt")
 		}
 		delete(rows[0].Options, "rtt")
+		if mem, ok := rows[0].Options["memlimit"]; ok {
+			if string(mem) != "8388608" {
+				return q, fmt.Errorf("unsupported CAKE option memlimit")
+			}
+			delete(rows[0].Options, "memlimit")
+		}
 		if string(rows[0].Options["fwmark"]) == `"0"` {
 			delete(rows[0].Options, "fwmark")
 		}

@@ -64,7 +64,7 @@ func (w *pressureWindow) observe(now time.Time, host, service system.Measurement
 }
 
 func (e *engine) sampleResources(ctx context.Context) {
-	metrics := system.ResourceSnapshot().Metrics
+	busy, total, _ := system.CPUSnapshot()
 	h, err := system.HostResources(ctx, "/")
 	if err != nil {
 		e.resourceMonitor = resourceMonitor{resources: ResourceStatus{Stop: true, Reason: err.Error()}}
@@ -77,7 +77,7 @@ func (e *engine) sampleResources(ctx context.Context) {
 			vm = ""
 		}
 	}
-	e.update(time.Now(), metrics["cpu"].Value, metrics["total"].Value, h, vm)
+	e.update(time.Now(), busy, total, h, vm)
 }
 
 func (e *engine) update(now time.Time, busy, total uint64, h system.HostInfo, vm string) {
@@ -151,19 +151,24 @@ func (e *engine) update(now time.Time, busy, total uint64, h system.HostInfo, vm
 }
 
 // A cleared rate leaves CAKE allocated. Charge each live journal identity
-// once, using the larger of the unlimited estimate and the kernel limit.
+// once, using the larger of the explicit 8 MiB TUN CAKE memlimit and the
+// kernel-reported limit (so larger pre-upgrade queues are still charged in full).
 func queueBudget(prepared map[string]transaction.AutoTarget, device string, target transaction.AutoTarget, links map[string]linkStats, queues map[string]queue) (uint64, error) {
+	const (
+		tunnelCAKEMemory   = 8 << 20
+		tunnelCAKEOverhead = 2 << 20
+	)
 	var required uint64
 	charge := func(name string, index int, limit uint64) error {
 		link := links[name]
 		if link.index != index || link.mtu == 0 || link.mtu > 65535 {
 			return fmt.Errorf("unverified TUN MTU for %s", name)
 		}
-		buffer := max(16<<20, link.mtu*10240, limit)
-		if buffer > math.MaxUint64-(4<<20) || required > math.MaxUint64-buffer-(4<<20) {
+		buffer := max(tunnelCAKEMemory, limit)
+		if buffer > math.MaxUint64-tunnelCAKEOverhead || required > math.MaxUint64-buffer-tunnelCAKEOverhead {
 			return fmt.Errorf("queue budget overflow for %s", name)
 		}
-		required += buffer + 4<<20
+		required += buffer + tunnelCAKEOverhead
 		return nil
 	}
 	for name, t := range prepared {

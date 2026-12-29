@@ -44,6 +44,11 @@ func TestRTNLNetwork(t *testing.T) {
 		*s.MemoryLimit != 65536 || *s.MemoryPeak != 4096 || *s.ACKDrops != 0 || *s.ECNMarks != 42 || !s.DelayValid || s.Delay != 77*time.Microsecond || s.Peak != 99*time.Microsecond {
 		t.Fatal(s)
 	}
+	ingress := bytes.Clone(root)
+	copy(ingress[12:16], u32(0xfffffff1))
+	if q2, _, err := decodeNetwork([][]byte{root, ingress}, [][]byte{link}); err != nil || q2["tun7"].capacity() != 375000 {
+		t.Fatalf("TC_H_INGRESS discarded root CAKE: %+v %v", q2["tun7"], err)
+	}
 	child := bytes.Clone(root)
 	clear(child[12:16])
 	for _, rows := range [][][]byte{{root, child}, {child, root}, {root, root, root}, {root[:len(root)-1]}, {append(bytes.Clone(root), opts...)}, {append(bytes.Clone(root), nla(8)...)}} {
@@ -145,7 +150,14 @@ func TestRTNLKernel(t *testing.T) {
 			if dev == "" {
 				t.Skip("ip route get fibmatch unavailable")
 			}
-			if got, gw := lookupRoute(t.Context(), key); got != dev || gw != gateway {
+			if got, gw := lookupRoute(t.Context(), key, nil); got != dev || gw != gateway {
+				t.Fatal(addr, got, gw, dev, gateway)
+			}
+			indexNames := map[int]string{}
+			for name, st := range l {
+				indexNames[st.index] = name
+			}
+			if got, gw := lookupRoute(t.Context(), key, indexNames); got != dev || gw != gateway {
 				t.Fatal(addr, got, gw, dev, gateway)
 			}
 		})

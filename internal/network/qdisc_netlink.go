@@ -95,7 +95,9 @@ func buildQueueRequest(q QueueImage, before *QueueImage, prepare bool) ([]byte, 
 			msg = order.AppendUint64(msg, q.Options["bandwidth"]/8)
 			// A same-handle change only updates the rate, including unlimited (0).
 			if flags&createExclusive != 0 {
-				for _, a := range [][2]uint32{{3, 3}, {5, 4}, {7, 200000}, {8, 10000}} {
+				// pkt_sched.h: DIFFSERV_MODE=BESTEFFORT(3), FLOW_MODE=FLOWS(5),
+				// RTT=200ms(7), TARGET=10ms(8), MEMORY=8MiB(10).
+				for _, a := range [][2]uint32{{3, 3}, {5, 4}, {7, 200000}, {8, 10000}, {10, 8 << 20}} {
 					msg = order.AppendUint16(msg, 8)
 					msg = order.AppendUint16(msg, uint16(a[0]))
 					msg = order.AppendUint32(msg, a[1])

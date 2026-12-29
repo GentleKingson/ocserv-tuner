@@ -546,6 +546,14 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 				if err := adapter.Execute(ctx, en, Undo); err == nil {
 					t.Fatal("removed modified queue")
 				}
+				queue = strings.Replace(cake, `"raw":true`, `"raw":true,"memlimit":4194304`, 1)
+				if err := adapter.Execute(ctx, en, Undo); err == nil {
+					t.Fatal("accepted custom CAKE memlimit")
+				}
+				queue = strings.Replace(cake, `"raw":true`, `"raw":true,"memlimit":8388608`, 1)
+				if err := adapter.Execute(ctx, en, Verify); err != nil {
+					t.Fatalf("rejected 8MiB CAKE memlimit: %v", err)
+				}
 				queue = cake
 			}
 		}

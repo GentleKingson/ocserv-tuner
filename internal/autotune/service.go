@@ -169,7 +169,7 @@ func run(ctx context.Context, service, socket string, prepareOnly bool) (err err
 			views, targets := e.step(at, rows, prepareOnly)
 			// Finish an in-flight queue transaction before restoring on stop.
 			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			err = w.Sync(writeCtx, targets)
+			err = w.SyncWithLive(writeCtx, targets, e.live)
 			cancel()
 			if err != nil {
 				return err

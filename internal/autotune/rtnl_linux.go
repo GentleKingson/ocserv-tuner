@@ -120,9 +120,15 @@ func decodeNetwork(qdiscs, links [][]byte) (map[string]queue, map[string]linkSta
 		if dev == "" {
 			continue // link disappeared between dumps
 		}
+		parent := o.Uint32(row[12:])
+		// Ingress / clsact hooks (TC_H_INGRESS = 0xfffffff1) do not affect the
+		// egress root qdisc tree; ignore them instead of discarding the root.
+		if parent == 0xfffffff1 {
+			continue
+		}
 		q := queue{Dev: dev}
-		// As in decodeQueues, count even non-root and unreadable rows.
-		if _, dup := queues[dev]; !dup && o.Uint32(row[12:]) == 0xffffffff {
+		// As in decodeQueues, count even non-root egress and unreadable rows.
+		if _, dup := queues[dev]; !dup && parent == 0xffffffff {
 			decodeRoot(row, &q)
 		}
 		queues[dev] = q
@@ -249,7 +255,7 @@ func routeRequest(key flow) []byte {
 	return msg
 }
 
-func lookupRoute(ctx context.Context, key flow) (string, string) {
+func lookupRoute(ctx context.Context, key flow, indexNames map[int]string) (string, string) {
 	msg := routeRequest(key)
 	if msg == nil {
 		return "", ""
@@ -264,6 +270,9 @@ func lookupRoute(ctx context.Context, key flow) (string, string) {
 	index, gateway := routeReply(rows[0], msg[0])
 	if index <= 0 {
 		return "", ""
+	}
+	if name := indexNames[int(index)]; name != "" {
+		return name, gateway
 	}
 	// net.InterfaceByIndex would dump every link for each flow.
 	link := make([]byte, syscall.SizeofIfInfomsg)

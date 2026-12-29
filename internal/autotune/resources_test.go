@@ -36,14 +36,14 @@ func TestQueueAdmission(t *testing.T) {
 	q := queue{Root: true, Kind: "cake", Handle: "7f01:", MemoryLimit: new(uint64(24 << 20)), MemoryPeak: new(uint64(66 << 20))}
 	queues := map[string]queue{"a": q, "other": q}
 	target := transaction.AutoTarget{Index: 2, Unlimited: true}
-	for _, limit := range []uint64{24 << 20, 4 << 20, 0, math.MaxUint64} {
+	for _, limit := range []uint64{24 << 20, 8 << 20, 4 << 20, 0, math.MaxUint64} {
 		*q.MemoryLimit = limit
 		bytes, err := queueBudget(managed, "b", target, links, queues)
 		if limit == 0 || limit == math.MaxUint64 {
 			if err == nil {
 				t.Fatal("invalid limit", limit)
 			}
-		} else if err != nil || bytes != max(limit, 16<<20)+(8<<20)+92160000 {
+		} else if err != nil || bytes != max(limit, 8<<20)+(2<<20)+(10<<20) {
 			t.Fatal(limit, bytes, err)
 		}
 	}
@@ -52,7 +52,7 @@ func TestQueueAdmission(t *testing.T) {
 		t.Fatal("missing limit")
 	}
 	delete(managed, "a")
-	if n, err := queueBudget(managed, "b", target, links, queues); err != nil || n != 96354304 {
+	if n, err := queueBudget(managed, "b", target, links, queues); err != nil || n != 10<<20 {
 		t.Fatal(n, err)
 	}
 	links["b"] = linkStats{index: 3, mtu: 1500}

@@ -28,6 +28,31 @@ func ResourceSnapshot() Path {
 	return p
 }
 
+// CPUSnapshot returns aggregate busy and total jiffies from /proc/stat without
+// reading /proc/net/snmp or /proc/net/netstat.
+func CPUSnapshot() (busy, total uint64, ok bool) {
+	raw, err := Read("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	line, _, _ := strings.Cut(raw, "\n")
+	values := strings.Fields(line)
+	if len(values) < 9 {
+		return 0, 0, false
+	}
+	for i, v := range values[1:9] {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+		total += n
+		if i != 3 && i != 4 {
+			busy += n
+		}
+	}
+	return busy, total, true
+}
+
 func observeResources(p *Path) {
 	if raw, err := Read("/proc/net/snmp"); err == nil {
 		if n, ok := procCounter(raw, "Tcp:", "OutSegs"); ok {
@@ -48,23 +73,9 @@ func observeResources(p *Path) {
 			p.Metrics["timeouts"] = Valid("TcpExt.TCPTimeouts", n)
 		}
 	}
-	if raw, e := Read("/proc/stat"); e == nil {
-		values := strings.Fields(strings.SplitN(raw, "\n", 2)[0])
-		if len(values) >= 9 {
-			var busy, total uint64
-			for i, v := range values[1:9] {
-				n, e := strconv.ParseUint(v, 10, 64)
-				if e != nil {
-					return
-				}
-				total += n
-				if i != 3 && i != 4 {
-					busy += n
-				}
-			}
-			p.Metrics["cpu"] = Valid("busy ticks", busy)
-			p.Metrics["total"] = Valid("CPU ticks", total)
-		}
+	if busy, total, ok := CPUSnapshot(); ok {
+		p.Metrics["cpu"] = Valid("busy ticks", busy)
+		p.Metrics["total"] = Valid("CPU ticks", total)
 	}
 }
 

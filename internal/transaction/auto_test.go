@@ -240,7 +240,7 @@ func TestAutoUnlimitedCrash(t *testing.T) {
 					return context.DeadlineExceeded
 				}
 				// Simulate process death before Sync's cleanup or Close can run.
-				if err := f.w.sync(ctx, f.targets); !errors.Is(err, context.DeadlineExceeded) {
+				if err := f.w.sync(ctx, f.targets, nil); !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatal(err)
 				}
 				if err := f.w.lock.Close(); err != nil {

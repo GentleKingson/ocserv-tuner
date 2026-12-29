@@ -25,6 +25,17 @@ type AutoTarget struct {
 	Unlimited bool // Requires zero Rate; Sync also requires an owned CAKE root.
 }
 
+// AutoLive carries the kernel-reported RTNL queue state from the current
+// sampling tick so AutoWriter can skip redundant tc/ip verification forks when
+// a prepared rate is unchanged and matches the already-verified profile.
+type AutoLive struct {
+	Index  int
+	Kind   string
+	Handle string
+	Rate   uint64 // CAKE bandwidth in bit/s (0 = unlimited)
+	Valid  bool
+}
+
 // AutoWriter owns the automatic queue journal until Close, even while idle.
 type AutoWriter struct {
 	mu           sync.Mutex
@@ -33,6 +44,18 @@ type AutoWriter struct {
 	a            Adapter
 	failed       bool
 	preparedOnly bool
+	verified     map[string]string
+}
+
+func verifiedKey(identity string, rate uint64) string {
+	return fmt.Sprintf("%s|%d", identity, rate)
+}
+
+func (w *AutoWriter) markVerified(name, identity string, rate uint64) {
+	if w.verified == nil {
+		w.verified = make(map[string]string)
+	}
+	w.verified[name] = verifiedKey(identity, rate)
 }
 
 func (s *Store) autoLock() string { return filepath.Join(s.Root, "auto.lock") }
@@ -174,6 +197,7 @@ func (w *AutoWriter) targetDisconnected(ctx context.Context, name string, t Auto
 }
 
 func (w *AutoWriter) undo(ctx context.Context, en Entry) error {
+	delete(w.verified, en.Queue.Device)
 	if en.AutoStage == "prepared" {
 		return w.release(ctx, en)
 	}
@@ -196,6 +220,7 @@ func (w *AutoWriter) forget(path string) error {
 }
 
 func (w *AutoWriter) restore(ctx context.Context) error {
+	clear(w.verified)
 	entries, err := w.liveEntries(ctx)
 	for name, en := range entries {
 		if e := w.undo(ctx, en); e != nil {
@@ -217,18 +242,26 @@ func (w *AutoWriter) Close(ctx context.Context) error {
 	}
 	err := errors.Join(w.restore(ctx), w.lock.Close())
 	w.lock = nil
+	w.verified = nil
 	return err
 }
 
 // Sync applies a complete desired set keyed by TUN name. Omission removes a
 // cap. On any failure stop allocating, attempt rollback, and require Close.
 func (w *AutoWriter) Sync(ctx context.Context, targets map[string]AutoTarget) error {
+	return w.SyncWithLive(ctx, targets, nil)
+}
+
+// SyncWithLive is like Sync, additionally accepting a current-tick RTNL live
+// snapshot to avoid per-tick tc/ip Verify subprocesses on unchanged rates.
+// Any rate change, first verification, or RTNL mismatch runs full Verify.
+func (w *AutoWriter) SyncWithLive(ctx context.Context, targets map[string]AutoTarget, live map[string]AutoLive) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.lock == nil || w.failed {
 		return ErrBusy
 	}
-	if err := w.sync(ctx, targets); err != nil {
+	if err := w.sync(ctx, targets, live); err != nil {
 		w.failed = true
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
@@ -237,7 +270,7 @@ func (w *AutoWriter) Sync(ctx context.Context, targets map[string]AutoTarget) er
 	return nil
 }
 
-func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) error {
+func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget, live map[string]AutoLive) error {
 	entries, err := w.liveEntries(ctx)
 	if err != nil {
 		return err
@@ -286,20 +319,32 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) er
 		if en.Queue.Index != t.Index || en.Queue.Identity != t.Identity || en.PreviousRate != 0 || en.PreviousUnlimited || en.UndoMTU != 0 {
 			return fmt.Errorf("%s: %w", name, ErrDrift)
 		}
-		if en.AutoStage == "prepared" && t.Unlimited && en.Desired.Options["bandwidth"] == 0 {
+		old := en.Desired.Options["bandwidth"]
+		if en.AutoStage == "prepared" && t.Unlimited && old == 0 {
 			continue
 		}
-		if err := w.a.Execute(ctx, en, Verify); err != nil {
-			if en.AutoStage == "prepared" && w.targetDisconnected(ctx, name, t) {
-				delete(entries, name)
-				if ferr := w.forget(w.path(en.Queue.Index)); ferr != nil && !os.IsNotExist(ferr) {
-					return fmt.Errorf("%s: %w", name, ferr)
-				}
-				continue
+		fastVerified := false
+		if en.AutoStage == "prepared" && !t.Unlimited && t.Rate == old && live != nil {
+			if lv, ok := live[name]; ok && lv.Valid && lv.Index == en.Queue.Index &&
+				lv.Kind == "cake" && lv.Handle == "7f01:" && lv.Rate == old &&
+				w.verified[name] == verifiedKey(en.Queue.Identity, old) {
+				fastVerified = true
 			}
-			return fmt.Errorf("%s: %w", name, err)
 		}
-		old := en.Desired.Options["bandwidth"]
+		if !fastVerified {
+			if err := w.a.Execute(ctx, en, Verify); err != nil {
+				delete(w.verified, name)
+				if en.AutoStage == "prepared" && w.targetDisconnected(ctx, name, t) {
+					delete(entries, name)
+					if ferr := w.forget(w.path(en.Queue.Index)); ferr != nil && !os.IsNotExist(ferr) {
+						return fmt.Errorf("%s: %w", name, ferr)
+					}
+					continue
+				}
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			w.markVerified(name, en.Queue.Identity, old)
+		}
 		if !t.Unlimited && (old == 0 || t.Rate < old) {
 			tighten = append(tighten, name)
 		} else if t.Rate != old {
@@ -309,6 +354,7 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) er
 	for _, name := range append(tighten, relax...) {
 		en := entries[name]
 		if err := w.set(ctx, en, targets[name].Rate); err != nil {
+			delete(w.verified, name)
 			if en.AutoStage == "prepared" && w.targetDisconnected(ctx, name, targets[name]) {
 				delete(entries, name)
 				if ferr := w.forget(w.path(en.Queue.Index)); ferr != nil && !os.IsNotExist(ferr) {
@@ -339,6 +385,7 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) er
 }
 
 func (w *AutoWriter) set(ctx context.Context, en Entry, rate uint64) error {
+	delete(w.verified, en.Queue.Device)
 	before := en.Queue
 	if old := en.Desired.Options["bandwidth"]; old != rate {
 		before = en.Desired
@@ -359,7 +406,10 @@ func (w *AutoWriter) set(ctx context.Context, en Entry, rate uint64) error {
 	// Trial includes exact readback. Only then retire the prior rate.
 	if en.PreviousRate != 0 || en.PreviousUnlimited {
 		en.PreviousRate, en.PreviousUnlimited = 0, false
-		return save(path, en)
+		if err := save(path, en); err != nil {
+			return err
+		}
 	}
+	w.markVerified(en.Queue.Device, en.Queue.Identity, rate)
 	return nil
 }

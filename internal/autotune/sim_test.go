@@ -644,8 +644,8 @@ func TestAutotuneFairPlusPathEval(t *testing.T) {
 	var rootBytes uint64 = 1_000_000
 	var tx1, tx2, ack1, ack2, sent1, sent2, out1, out2 uint64 = 100_000, 100_000, 110_000, 110_000, 110_000, 110_000, 110_000, 110_000
 	var pkt1, pkt2 uint64 = 100, 100
-	fairChanges, pathActive := 0, 0
-	var prevFair1 uint64
+	fairChanges, jitterChanges, pathActive := 0, 0, 0
+	var prevFair1, prevPath1 uint64
 
 	for sec := 0; sec < 60; sec++ {
 		at := now.Add(time.Duration(sec) * time.Second)
@@ -693,14 +693,22 @@ func TestAutotuneFairPlusPathEval(t *testing.T) {
 		if sec > 5 {
 			if st[0].FairBPS != prevFair1 && prevFair1 != 0 {
 				fairChanges++
+				if pathActive == 0 && st[0].PathBPS == 0 {
+					jitterChanges++
+				}
 			}
 			prevFair1 = st[0].FairBPS
+			_ = prevPath1
+			prevPath1 = st[0].PathBPS
 			if st[0].PathBPS != 0 {
 				pathActive++
 			}
 		}
 	}
-	t.Logf("S10_FairPlusPath: fairChanges=%d pathActiveTicks=%d/54", fairChanges, pathActive)
+	t.Logf("S10_FairPlusPath: fairChanges=%d learnJitterChanges=%d pathActiveTicks=%d/54", fairChanges, jitterChanges, pathActive)
+	if jitterChanges != 0 || pathActive < 30 {
+		t.Fatalf("S10 fair+path hysteresis failed: learnJitterChanges=%d fairChanges=%d pathActive=%d", jitterChanges, fairChanges, pathActive)
+	}
 }
 
 func BenchmarkControlStepSteady(b *testing.B) {
@@ -731,5 +739,20 @@ func BenchmarkCountersConntrack10k(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		_ = counters(raw)
+	}
+}
+
+func BenchmarkCountersConntrack10kFiltered(b *testing.B) {
+	var sb strings.Builder
+	for i := range 10000 {
+		fmt.Fprintf(&sb, "ipv4     2 tcp      6 431999 ESTABLISHED src=192.0.%d.%d dst=198.51.100.1 sport=%d dport=443 packets=100 bytes=120000 src=198.51.100.1 dst=192.0.%d.%d sport=443 dport=%d packets=100 bytes=240000 [ASSURED] mark=0 use=1\n",
+			(i/250)%255, i%250+1, 10000+i%40000, (i/250)%255, i%250+1, 10000+i%40000)
+	}
+	raw := sb.String()
+	want := map[string]struct{}{"192.0.0.1": {}, "192.0.0.2": {}}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = countersFor(raw, want)
 	}
 }

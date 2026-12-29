@@ -54,7 +54,9 @@ func (g *group) allocate(at time.Time, root outlet, members []*track, paused boo
 	accounts := map[string]int{}
 	var tunnels [][]*track
 	var needs []uint64
+	prevFair := make(map[*track]uint64, len(members))
 	for _, m := range members {
+		prevFair[m] = m.fair
 		m.fair = 0
 		if paused || elapsed > 7*time.Second || m.since != g.start || m.inner == 0 || m.outer < m.inner || m.outer/2 > m.inner || m.outer > math.MaxUint64-outer {
 			continue
@@ -108,7 +110,13 @@ func (g *group) allocate(at time.Time, root outlet, members []*track, paused boo
 			limits[j] = m.need
 		}
 		for j, n := range fill(share, limits) {
-			tunnels[i][j].fair = n * 8
+			next := n * 8
+			// Hold existing nonzero fair allocation across <4% background jitter
+			// so path Control learning is not reset every 5s interval.
+			if prev := prevFair[tunnels[i][j]]; prev != 0 && next != 0 && math.Abs(float64(next)/float64(prev)-1) < 0.04 {
+				next = prev
+			}
+			tunnels[i][j].fair = next
 		}
 	}
 }

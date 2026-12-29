@@ -66,6 +66,7 @@ type engine struct {
 	udp      udpSampler
 	started  time.Time
 	prepared map[string]transaction.AutoTarget // nil for offline preview
+	live     map[string]transaction.AutoLive   // current-tick RTNL snapshot for AutoWriter fast-path
 	tracks   map[string]*track
 	groups   map[string]*group
 	resourceMonitor
@@ -289,7 +290,7 @@ func (e *engine) step(at time.Time, rows []reading, preview bool) ([]SessionStat
 			v.Reason = m.skip
 		case m.protocol != "tls" && m.protocol != "dtls":
 			v.Reason = "data channel unconfirmed"
-		case m.fair != 0 && d.Path == 0 && !wasActive:
+		case m.fair != 0 && d.Path == 0 && !wasActive && (d.Reason == "" || d.Reason == "sampling" || d.Reason == "no stable reference"):
 			v.Reason = "fair allocation"
 		case !sample.Eligible:
 			v.Reason = "no TLS + BBR path trial"

@@ -12,4 +12,4 @@ func readNetwork(context.Context) (map[string]queue, map[string]linkStats, time.
 	return nil, nil, time.Time{}, time.Time{}, errors.ErrUnsupported
 }
 
-func lookupRoute(context.Context, flow) (string, string) { return "", "" }
+func lookupRoute(context.Context, flow, map[int]string) (string, string) { return "", "" }

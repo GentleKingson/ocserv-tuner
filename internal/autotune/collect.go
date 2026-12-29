@@ -15,6 +15,7 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/network"
 	"github.com/GentleKingson/ocserv-tuner/internal/ocserv"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
+	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
 )
 
 type flow struct {
@@ -22,36 +23,96 @@ type flow struct {
 	local, peer netip.AddrPort
 }
 
+func nextField(s string) (field, rest string) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i == len(s) {
+		return "", ""
+	}
+	j := i
+	for j < len(s) && s[j] != ' ' && s[j] != '\t' {
+		j++
+	}
+	return s[i:j], s[j:]
+}
+
 // Only accept an unambiguous reply tuple with accounting already enabled.
 // Never turn on conntrack, load modules or generate packets to populate it.
 func counters(raw string) map[flow]uint64 {
+	return countersFor(raw, nil)
+}
+
+func countersFor(raw string, wantIPs map[string]struct{}) map[flow]uint64 {
 	values := map[flow]uint64{}
 	for line := range strings.SplitSeq(raw, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 6 || (f[2] != "tcp" && f[2] != "udp") {
+		if line == "" {
 			continue
 		}
-		var tuples []netip.AddrPort
+		_, rest := nextField(line) // l3proto
+		_, rest = nextField(rest)  // l3num
+		proto, rest := nextField(rest)
+		if proto != "tcp" && proto != "udp" {
+			continue
+		}
+		var tuples [4]netip.AddrPort
+		nt := 0
 		var count uint64
-		for i, v := range f {
-			if !strings.HasPrefix(v, "src=") || len(f)-i < 6 {
+		for rest != "" {
+			tok, r := nextField(rest)
+			rest = r
+			if !strings.HasPrefix(tok, "src=") {
 				continue
 			}
-			src, a := netip.ParseAddr(strings.TrimPrefix(v, "src="))
-			dst, b := netip.ParseAddr(strings.TrimPrefix(f[i+1], "dst="))
-			sport, c := strconv.ParseUint(strings.TrimPrefix(f[i+2], "sport="), 10, 16)
-			dport, d := strconv.ParseUint(strings.TrimPrefix(f[i+3], "dport="), 10, 16)
-			n, e := strconv.ParseUint(strings.TrimPrefix(f[i+5], "bytes="), 10, 64)
-			if a != nil || b != nil || c != nil || d != nil || e != nil || !strings.HasPrefix(f[i+5], "bytes=") {
+			dstTok, r := nextField(rest)
+			sportTok, r := nextField(r)
+			dportTok, r := nextField(r)
+			_, r = nextField(r) // packets=
+			bytesTok, r := nextField(r)
+			if bytesTok == "" || !strings.HasPrefix(bytesTok, "bytes=") {
 				break
 			}
-			tuples = append(tuples, netip.AddrPortFrom(src, uint16(sport)), netip.AddrPortFrom(dst, uint16(dport)))
+			srcStr := tok[4:]
+			dstStr, okDst := strings.CutPrefix(dstTok, "dst=")
+			if !okDst {
+				break
+			}
+			if wantIPs != nil && nt == 0 {
+				if _, ok := wantIPs[srcStr]; !ok {
+					if _, ok2 := wantIPs[dstStr]; !ok2 {
+						nt = -1
+						break
+					}
+				}
+			}
+			src, a := netip.ParseAddr(srcStr)
+			dst, b := netip.ParseAddr(dstStr)
+			sportStr, okS := strings.CutPrefix(sportTok, "sport=")
+			dportStr, okD := strings.CutPrefix(dportTok, "dport=")
+			if a != nil || b != nil || !okS || !okD {
+				break
+			}
+			sport, c := strconv.ParseUint(sportStr, 10, 16)
+			dport, d := strconv.ParseUint(dportStr, 10, 16)
+			n, e := strconv.ParseUint(bytesTok[6:], 10, 64)
+			if c != nil || d != nil || e != nil {
+				break
+			}
+			if nt+2 > len(tuples) {
+				nt = -1
+				break
+			}
+			tuples[nt] = netip.AddrPortFrom(src, uint16(sport))
+			tuples[nt+1] = netip.AddrPortFrom(dst, uint16(dport))
+			nt += 2
 			count = n
+			rest = r
 		}
-		if len(tuples) != 4 || tuples[0] != tuples[3] || tuples[1] != tuples[2] {
+		if nt != 4 || tuples[0] != tuples[3] || tuples[1] != tuples[2] {
 			continue
 		}
-		k := flow{f[2], tuples[2], tuples[3]}
+		k := flow{proto, tuples[2], tuples[3]}
 		if _, dup := values[k]; dup {
 			count = 0
 		}
@@ -210,6 +271,9 @@ func decodeQueues(raw []byte) (map[string]queue, error) {
 		if err != nil {
 			return nil, err
 		}
+		if !q.Root && (q.Kind == "ingress" || q.Kind == "clsact") {
+			continue
+		}
 		if _, dup := queues[q.Dev]; dup {
 			q = queue{Dev: q.Dev}
 		}
@@ -220,6 +284,7 @@ func decodeQueues(raw []byte) (map[string]queue, error) {
 
 func (e *engine) collect(ctx context.Context, service, socket string) ([]reading, error) {
 	e.started = time.Now()
+	e.live = nil
 	e.sampleResources(ctx)
 	sessions, err := e.sampler.Sessions(ctx, service, socket)
 	if err != nil || len(sessions) == 0 {
@@ -230,30 +295,68 @@ func (e *engine) collect(ctx context.Context, service, socket string) ([]reading
 	if err != nil {
 		return nil, err
 	}
+	indexNames := make(map[int]string, len(links))
+	for name, l := range links {
+		if l.index > 0 {
+			indexNames[l.index] = name
+		}
+	}
 	// Keep the link and conntrack snapshots adjacent, before route lookups.
 	result := make([]reading, len(sessions))
+	live := make(map[string]transaction.AutoLive, len(sessions))
+	sessionDevs := make(map[string]struct{}, len(sessions))
+	hasDTLS := false
 	for i, s := range sessions {
+		sessionDevs[s.Device] = struct{}{}
+		if s.Protocol == "dtls" {
+			hasDTLS = true
+		}
 		r := &result[i]
 		r.session = s
 		r.sample = Sample{At: s.TCPAt, TUNAt: tunAt, QueueAt: queueAt, Native: s.NativeBPS, RTT: s.RTT, Acked: s.Acked, Sent: s.Sent, Segments: s.DataSegments, Unsent: s.Unsent, Retrans: s.Retrans}
-		queues[s.Device].metrics(&r.sample)
+		q := queues[s.Device]
+		q.metrics(&r.sample)
 		link := links[s.Device]
 		r.sample.MTU, r.sample.TX, r.sample.DeviceDrops = link.mtu, link.tx, link.drops
 		if link.index != s.Index || link.mtu == 0 || link.mtu > 65535 {
 			r.sample.QueueValid = false
 		}
-	}
-	var counts map[flow]uint64
-	if raw, err := system.Read("/proc/net/nf_conntrack"); err == nil {
-		if time.Since(queueAt) <= maxSkew {
-			counts = counters(raw)
+		if r.sample.QueueValid && q.Root && q.Kind == "cake" && q.Handle == "7f01:" && q.Options != nil {
+			live[s.Device] = transaction.AutoLive{
+				Index:  link.index,
+				Kind:   q.Kind,
+				Handle: q.Handle,
+				Rate:   q.capacity() * 8,
+				Valid:  true,
+			}
 		}
 	}
+	e.live = live
 	hasRoot := false
-	for _, q := range queues {
+	for dev, q := range queues {
+		if _, isSession := sessionDevs[dev]; isSession {
+			continue
+		}
 		if q.capacity() > 0 {
 			hasRoot = true
 			break
+		}
+	}
+	var counts map[flow]uint64
+	if hasRoot || hasDTLS {
+		if raw, err := system.Read("/proc/net/nf_conntrack"); err == nil {
+			if time.Since(queueAt) <= maxSkew {
+				wantIPs := make(map[string]struct{}, len(sessions)*2)
+				for _, s := range sessions {
+					if s.Local != "" {
+						wantIPs[s.Local] = struct{}{}
+					}
+					if s.Peer != "" {
+						wantIPs[s.Peer] = struct{}{}
+					}
+				}
+				counts = countersFor(raw, wantIPs)
+			}
 		}
 	}
 	_, cakeErr := os.Stat("/sys/module/sch_cake")
@@ -281,7 +384,7 @@ func (e *engine) collect(ctx context.Context, service, socket string) ([]reading
 				}
 			}
 			if hasRoot && r.outer > 0 || proto == "tcp" && s.BBR {
-				dev, gateway := lookupRoute(ctx, key)
+				dev, gateway := lookupRoute(ctx, key, indexNames)
 				root := queues[dev]
 				if dev != "" && dev != s.Device {
 					if id, err := network.TunnelIdentityAt("/", dev, links[dev].index); err == nil {

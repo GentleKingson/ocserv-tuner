@@ -32,7 +32,8 @@ func prepareSetup(t *testing.T) (*autoFixture, AutoTarget) {
 	}
 	send := f.a.sendQueue
 	f.a.sendQueue = func(ctx context.Context, msg []byte) error {
-		if len(f.writes) == 0 && (len(msg) != 96 || binary.NativeEndian.Uint16(msg[6:]) != 0x605 || binary.NativeEndian.Uint64(msg[56:]) != 0) {
+		if len(f.writes) == 0 && (len(msg) != 104 || binary.NativeEndian.Uint16(msg[6:]) != 0x605 || binary.NativeEndian.Uint64(msg[56:]) != 0 ||
+			binary.NativeEndian.Uint16(msg[98:]) != 10 || binary.NativeEndian.Uint32(msg[100:]) != 8<<20) {
 			t.Fatal("not exclusive unlimited template", msg)
 		}
 		return send(ctx, msg)
@@ -151,7 +152,7 @@ func TestAutoPreparedCrash(t *testing.T) {
 			}
 			return context.DeadlineExceeded
 		}
-		if err := f.w.sync(ctx, f.targets); !errors.Is(err, context.DeadlineExceeded) {
+		if err := f.w.sync(ctx, f.targets, nil); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
 		if err := f.w.lock.Close(); err != nil {
@@ -276,5 +277,59 @@ func TestAutoPreparedDefaultFQ(t *testing.T) {
 	}
 	if err := f.w.Close(ctx); err != nil || f.rates[3] != 0 {
 		t.Fatalf("Close failed on fq-prepared tunnel: err=%v rates=%v", err, f.rates)
+	}
+}
+
+func TestAutoSyncWithLiveFastPath(t *testing.T) {
+	f, free := prepareSetup(t)
+	ctx := t.Context()
+	if err := f.w.Prepare(ctx, free, "tun0"); err != nil {
+		t.Fatal(err)
+	}
+	baseRun := f.w.a.Run
+	calls := 0
+	f.w.a.Run = func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+		calls++
+		return baseRun(ctx, cmd, args...)
+	}
+	// First Sync changes unlimited -> 800000: must run full Verify + Trial readback.
+	if err := f.w.SyncWithLive(ctx, f.targets, nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 || f.rates[3] != 800000 {
+		t.Fatalf("expected full verify+readback on initial rate set: calls=%d rates=%v", calls, f.rates)
+	}
+	// Steady-state tick with matching RTNL AutoLive: zero tc/ip forks!
+	calls = 0
+	live := map[string]AutoLive{
+		"tun0": {Index: 3, Kind: "cake", Handle: "7f01:", Rate: 800000, Valid: true},
+	}
+	for range 5 {
+		if err := f.w.SyncWithLive(ctx, f.targets, live); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 tc/ip subprocess calls on steady-state fast-path, got %d", calls)
+	}
+	// Rate change must still invoke full Verify + Trial readback.
+	changed := map[string]AutoTarget{"tun0": f.targets["tun0"]}
+	t0 := changed["tun0"]
+	t0.Rate = 640000
+	changed["tun0"] = t0
+	if err := f.w.SyncWithLive(ctx, changed, live); err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 || f.rates[3] != 640000 {
+		t.Fatalf("expected full verify on rate change: calls=%d rates=%v", calls, f.rates)
+	}
+	// External drift reflected in RTNL live snapshot must fall back to Verify and fail with ErrDrift.
+	calls = 0
+	f.rates[3] = 1200000
+	driftedLive := map[string]AutoLive{
+		"tun0": {Index: 3, Kind: "cake", Handle: "7f01:", Rate: 1200000, Valid: true},
+	}
+	if err := f.w.SyncWithLive(ctx, changed, driftedLive); !errors.Is(err, ErrDrift) || calls == 0 {
+		t.Fatalf("expected ErrDrift via Verify fallback, got err=%v calls=%d", err, calls)
 	}
 }
