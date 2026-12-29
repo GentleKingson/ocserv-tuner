@@ -114,12 +114,30 @@ apply_link() {
     local extra_pkts=$(( (rate * delay * 3 + packet_bits - 1) / packet_bits ))
     (( extra_pkts < 40 )) && extra_pkts=40
     local limit=$(( (rate * delay + packet_bits - 1) / packet_bits + 1 + extra_pkts ))
+    local has_seed=0
+    if tc qdisc help netem 2>&1 | grep -q '\bseed\b'; then
+        has_seed=1
+    fi
+    local netem_args=(limit "$limit" delay "${delay}ms" rate "${rate}kbit")
+    if (( loss > 0 )); then
+        netem_args+=(loss random "$((loss / 10)).$((loss % 10))%")
+    fi
+    if (( has_seed == 1 )); then
+        netem_args+=(seed "$SEED")
+    fi
     if [[ $action == add ]]; then
-        ip netns exec eval_srv bash "$HERE/autotune-link.sh" eval_c1 eth0 "$rate" "$delay" "$loss" "$SEED" "$packet_bytes" "$extra_pkts"
+        if (( has_seed == 1 )); then
+            ip netns exec eval_srv bash "$HERE/autotune-link.sh" eval_c1 eth0 "$rate" "$delay" "$loss" "$SEED" "$packet_bytes" "$extra_pkts"
+        else
+            ip -n eval_c1 link add v3ifb type ifb
+            ip -n eval_c1 link set v3ifb up
+            ip netns exec eval_c1 tc qdisc add dev v3ifb root netem "${netem_args[@]}"
+            ip netns exec eval_c1 tc qdisc add dev eth0 ingress
+            ip netns exec eval_c1 tc filter add dev eth0 ingress protocol ip matchall action mirred egress redirect dev v3ifb
+            ip netns exec eval_c1 tc -s qdisc show dev v3ifb
+        fi
     else
-        ip netns exec eval_c1 tc qdisc change dev v3ifb root netem \
-            limit "$limit" delay "${delay}ms" rate "${rate}kbit" \
-            loss random "$((loss / 10)).$((loss % 10))%" seed "$SEED"
+        ip netns exec eval_c1 tc qdisc change dev v3ifb root netem "${netem_args[@]}"
     fi
 }
 
