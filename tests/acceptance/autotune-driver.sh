@@ -81,7 +81,8 @@ ensure_binaries() {
 stop_services() {
     systemctl stop ocserv-tuner-autotune.service 2>/dev/null || true
     systemctl stop ocserv.service 2>/dev/null || true
-    rm -rf /run/systemd/system/ocserv.service.d/eval.conf \
+    rm -rf /run/systemd/system/ocserv.service \
+           /run/systemd/system/ocserv.service.d/eval.conf \
            /run/systemd/system/ocserv-tuner-autotune.service.d/eval.conf
     systemctl unmask --runtime ocserv.socket 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
@@ -90,6 +91,13 @@ stop_services() {
 ORIG_DEFAULT_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)
 
 cleanup_netns() {
+    local rc=$?
+    if (( rc != 0 )); then
+        echo "=== ERROR DIAGNOSTICS (rc=$rc) ===" >&2
+        journalctl -u ocserv.service -n 40 --no-pager >&2 2>/dev/null || true
+        journalctl -u ocserv-tuner-autotune.service -n 60 --no-pager >&2 2>/dev/null || true
+        [[ -f /run/ocserv-tuner/autotune.json ]] && cat /run/ocserv-tuner/autotune.json >&2 || true
+    fi
     for p in "${BG_PIDS[@]:-}"; do
         [[ -n $p ]] && kill "$p" 2>/dev/null || true
         [[ -n $p ]] && wait "$p" 2>/dev/null || true
@@ -245,14 +253,13 @@ EOF
 
     # 3. Run real systemd ocserv.service (and autotune service in 'on' mode) inside eval_srv
     systemctl mask --runtime ocserv.socket 2>/dev/null || true
-    mkdir -p /run/systemd/system/ocserv.service.d /run/systemd/system/ocserv-tuner-autotune.service.d
-    cat >/run/systemd/system/ocserv.service.d/eval.conf <<EOF
+    mkdir -p /run/systemd/system /run/systemd/system/ocserv-tuner-autotune.service.d
+    cat >/run/systemd/system/ocserv.service <<EOF
 [Unit]
-Requires=
-After=
+Description=Isolated ocserv evaluation instance
+
 [Service]
 Type=simple
-ExecStart=
 ExecStart=/usr/sbin/ocserv --foreground --config $WORK/ocserv.conf
 NetworkNamespacePath=/run/netns/eval_srv
 EOF
@@ -263,10 +270,7 @@ ExecStart=/usr/local/sbin/ocserv-tuner autotune run --authorize --service ocserv
 NetworkNamespacePath=/run/netns/eval_srv
 EOF
     systemctl daemon-reload
-    if ! systemctl start ocserv.service; then
-        journalctl -u ocserv.service -n 50 --no-pager >&2 || true
-        exit 1
-    fi
+    systemctl start ocserv.service
     for _ in {1..30}; do
         if ip netns exec eval_srv ss -H -lnt 'sport = :443' | grep -q . && [[ -S /run/occtl.socket ]]; then break; fi
         sleep 0.5
@@ -275,10 +279,7 @@ EOF
     occtl --socket-file /run/occtl.socket --json show users >/dev/null
 
     if [[ $mode == on ]]; then
-        if ! systemctl start ocserv-tuner-autotune.service; then
-            journalctl -u ocserv-tuner-autotune.service -n 80 --no-pager >&2 || true
-            exit 1
-        fi
+        systemctl start ocserv-tuner-autotune.service
         # Wait until connect socket is ready AND resource monitor (PSI/CPU) has warmed up.
         for _ in {1..40}; do
             if [[ -S /run/ocserv-tuner/connect.sock ]] && [[ -f /run/ocserv-tuner/autotune.json ]] &&
@@ -288,10 +289,7 @@ EOF
             fi
             sleep 0.5
         done
-        systemctl is-active --quiet ocserv-tuner-autotune.service || {
-            journalctl -u ocserv-tuner-autotune.service -n 80 --no-pager >&2 || true
-            exit 1
-        }
+        systemctl is-active --quiet ocserv-tuner-autotune.service
     fi
 
     # 4. Start autoload origin servers in eval_target
