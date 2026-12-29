@@ -187,15 +187,21 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 		if lossy && c.lossy {
 			// High-RTT CUBIC flows behind a multi-second Unsent buffer need
 			// 2-3 inner RTTs to finish backing off after shaping starts. Grant
-			// bounded grace while Unsent is rapidly draining and loss/delay fall.
-			activeDrainGrace := c.phase == "drain" && c.lossGrace < 2 && s.At.Sub(c.started) < 25*time.Second &&
+			// bounded grace while Unsent is actively draining and either loss
+			// falls, CAKE delay is below target, or CAKE delay is collapsing.
+			unsentDraining := s.Unsent < c.guard.Unsent &&
+				(s.Unsent == 0 ||
+					float64(s.Unsent)/max(ack, 1) <= .85*c.initialWait ||
+					c.guard.Unsent > 0 && float64(c.guard.Unsent-s.Unsent) >= .15*float64(c.guard.Unsent))
+			delayCollapsing := s.Delay > 0 && c.guard.Delay > 0 && s.Delay <= c.guard.Delay/2
+			activeDrainGrace := c.phase == "drain" && c.lossGrace < 3 && s.At.Sub(c.started) < 30*time.Second &&
 				!lowACK && aligned(c.guard, s) && packets >= minReviewPackets &&
-				s.Unsent < c.guard.Unsent &&
-				(s.Unsent == 0 || float64(s.Unsent)/max(ack, 1) <= .78*c.initialWait) &&
-				(loss < c.lastLoss || s.Delay.Seconds() <= delayLimit)
+				unsentDraining &&
+				(loss < c.lastLoss || s.Delay.Seconds() <= delayLimit || delayCollapsing)
 			if activeDrainGrace {
 				c.lossGrace++
 				c.lastLoss = loss
+				c.localBad, c.lowACK = local, lowACK
 				c.guard = s
 				c.relax = s.At.Add(time.Minute)
 				return "draining"
@@ -204,9 +210,9 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 			// measured supply reduction earns one more fixed-rate guard window.
 			crossingDrain := c.phase == "drain" || c.phase == "settle" && c.guard.At.Before(c.window[0].At)
 			drained := !c.zeroSince.IsZero() && s.At.Sub(c.zeroSince) >= 3*time.Second
-			stable := s.CakeBPS == c.path && c.guard.CakeBPS == c.path && c.path >= pre.floor() &&
+			stable := s.CakeBPS == c.path && c.guard.CakeBPS == c.path && c.path >= pre.rate(.85) &&
 				out*8 >= .9*float64(c.path)*s.queueSpan(c.guard).Seconds()
-			quiet := !local && !lowACK && !c.localBad && !c.lowACK && growth <= packet &&
+			quiet := !local && !lowACK && !c.lowACK && growth <= packet &&
 				s.Delay.Seconds() <= delayLimit && s.Peak.Seconds() <= waitLimit
 			if !crossingDrain || !drained || !stable || !quiet || packets < minReviewPackets ||
 				loss >= c.lastLoss || response != "mixed" || s.At.Sub(c.started) >= 45*time.Second {
@@ -253,7 +259,13 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 		if pre.rate(.9) >= minLimit(s.Native, s.Fair) {
 			return c.withdraw("policy took over")
 		}
-		if c.localBad || !localOK || gap != "" || heavyRecovery {
+		// Raising the rate from deep drain (<90%) up to the 90% drain floor
+		// relieves CAKE; if Unsent is already drained and actual queue wait
+		// stays under hardLimit with delay <= waitLimit, allow floor restore.
+		drainedSafe := s.Unsent == 0 && !c.lowACK && aligned(a, s) &&
+			s.Delay.Seconds() <= waitLimit &&
+			float64(s.Backlog)*s.queueSpan(a).Seconds() <= hardLimit*float64(s.Dequeued-a.Dequeued)
+		if (!localOK || c.localBad) && !drainedSafe || gap != "" || heavyRecovery {
 			return c.withdraw("deep drain unsafe")
 		}
 		if s.paused || c.lowACK {
@@ -268,6 +280,7 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 			}
 		}
 		c.path, c.window, c.response = pre.rate(.9), nil, "unknown"
+		c.localBad = false
 		c.lowSince = time.Time{}
 		c.zeroSince = time.Time{}
 		return "restore drain floor"
@@ -509,6 +522,7 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 		}
 	}
 	c.phase, c.lastGood, c.verifyBy = "hold", c.path, time.Time{}
+	c.deepUntil = time.Time{}
 	c.deadline = s.At.Add(5 * time.Minute) // healthy rolling lease renewal
 	c.review = s.At.Add(10 * time.Second)
 	// Release only when shaping is no longer binding (no local queue and zero outer backlog).
@@ -581,6 +595,11 @@ func (c *Control) rebaselineDown(s Sample, ack float64) string {
 	c.zeroSince, c.lowSince, c.quietSince = time.Time{}, time.Time{}, time.Time{}
 	c.response = "unknown"
 	c.supplyBefore = c.before.tx
+	if len(c.recent) >= 2 {
+		if dt := s.tunSpan(c.recent[0]).Seconds(); dt > 0 && s.TX > c.recent[0].TX {
+			c.supplyBefore = max(c.supplyBefore, float64(s.TX-c.recent[0].TX)/dt)
+		}
+	}
 	c.rebaselines++
 	c.stepUpStreak = 0
 	if next < c.before.rate(.90) {

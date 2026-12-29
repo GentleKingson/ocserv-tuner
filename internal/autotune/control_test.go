@@ -1392,3 +1392,71 @@ func TestP1TUNGrowingDelayFloor(t *testing.T) {
 		t.Fatalf("expected verified on shallow jitter, got %+v", d)
 	}
 }
+
+func TestP1EarlyDrainBackpressure(t *testing.T) {
+	c, s := new(Control), controlStart()
+	s.Queue, s.MTU, s.Unsent = "cake/7f01:", 1434, 1_200_000
+	c.Step(s)
+	var d Decision
+	for range 8 {
+		tickControl(&s, 360_000)
+		d = c.Step(s)
+		if d.Path != 0 {
+			break
+		}
+	}
+	if d.Path == 0 {
+		t.Fatalf("expected trial, got %+v", d)
+	}
+	s.CakeBPS = d.Path
+	// First tick of drain: ocserv pauses tun_fd read while pre-existing SO_SNDBUF drains.
+	s.At = s.At.Add(time.Second)
+	s.Acked += 360_000
+	s.Sent += 360_000
+	s.Unsent -= 360_000
+	d = c.Step(s)
+	if d.Path == 0 || d.Reason != "TUN backpressure" {
+		t.Fatalf("expected bounded TUN backpressure pause in early drain, got %+v", d)
+	}
+	// Next tick TUN resumes normally; trial stays active.
+	tickControl(&s, d.Path/8)
+	s.Unsent -= 50_000
+	if d = c.Step(s); d.Path == 0 {
+		t.Fatalf("expected drain to continue after 1s backpressure, got %+v", d)
+	}
+}
+
+func TestP1CollapsingDelayDrainGrace(t *testing.T) {
+	c, s := new(Control), controlStart()
+	s.Queue, s.MTU, s.Unsent = "cake/7f01:", 1434, 3_000_000
+	c.Step(s)
+	var d Decision
+	for range 8 {
+		tickControl(&s, 1_100_000)
+		d = c.Step(s)
+		if d.Path != 0 {
+			break
+		}
+	}
+	if d.Path == 0 {
+		t.Fatalf("expected trial, got %+v", d)
+	}
+	s.CakeBPS = d.Path
+	for i := 1; i <= 10; i++ {
+		tickControl(&s, d.Path/8)
+		s.Unsent -= 270_000 // drains 3.0MB -> 300KB in 10s
+		if i <= 5 {
+			s.Drops += 200
+			*s.TinBytes += 200_000
+			s.Delay, s.Peak = 1100*time.Millisecond, 1800*time.Millisecond
+		} else {
+			s.Drops += 280 // slightly higher ramp-down avg loss than 0..5 ramp-up
+			*s.TinBytes += 280_000
+			s.Delay, s.Peak = 75*time.Millisecond, 130*time.Millisecond // >50% delay collapse!
+		}
+		d = c.Step(s)
+		if d.Path == 0 {
+			t.Fatalf("collapsing delay with rapid Unsent drain aborted at i=%d: %+v", i, d)
+		}
+	}
+}

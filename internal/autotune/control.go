@@ -273,9 +273,10 @@ func (c *Control) advance(s Sample) string {
 	tunBackpressure := false
 	if s.TX == p.TX {
 		drainingTail := s.Unsent == 0 || (s.Unsent < p.Unsent && s.Acked > p.Acked)
-		if c.path == 0 && s.Unsent > 4096 && drainingTail && s.Sent > p.Sent {
-			// Unshaped ocserv workers pause reading tun_fd while outer TCP
-			// SO_SNDBUF drains. Keep the learning window across bounded gaps.
+		if (c.path == 0 || c.phase == "drain" && s.At.Sub(c.started) <= 5*time.Second) && s.Unsent > 4096 && drainingTail && s.Sent > p.Sent {
+			// Unshaped or newly-shaped ocserv workers can pause reading tun_fd
+			// while pre-existing outer TCP SO_SNDBUF drains. Keep the window across
+			// bounded gaps instead of aborting on the first tick.
 			tunBackpressure = true
 			if gap == "" {
 				gap = "TUN backpressure"
@@ -475,7 +476,7 @@ func (c *Control) advance(s Sample) string {
 	if q > 0.35 {
 		frac := min(0.15, max(0.04, q/12.0))
 		floor := w.rate(.85)
-		if !c.deepUntil.IsZero() && !s.At.Before(c.deepUntil) {
+		if !c.deepUntil.IsZero() && c.deepUntil.Sub(s.At) < 10*time.Second {
 			floor = w.rate(.90)
 		}
 		cut = min(steady, max(floor, w.rate(1-frac)))
