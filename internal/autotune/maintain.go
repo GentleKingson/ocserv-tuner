@@ -33,8 +33,12 @@ func (c *Control) loaded() bool {
 			queued++
 		}
 	}
+	p := c.recent[len(c.recent)-2]
+	saturated := c.path > 0 && float64(b.Dequeued-p.Dequeued)*8 >= .88*float64(c.path)*b.queueSpan(p).Seconds()
 	// The rate floor belongs to performance verification, not demand detection.
-	return queued >= 3 && b.Backlog > 0 && b.Acked > a.Acked
+	// Tolerate a single instantaneous zero-backlog snapshot when CAKE is actively
+	// dequeuing near its shaped ceiling so step-up probes are not starved.
+	return queued >= 3 && (b.Backlog > 0 || p.Backlog > 0 && saturated) && b.Acked > a.Acked
 }
 
 // A rate change starts a fresh comparison, never a fresh lease.
@@ -168,7 +172,12 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 		pressure := (drops > 0 || marked || growth > packet) && (wait > waitLimit || warn)
 		local := wait > hardLimit || s.Delay.Seconds() > hardLimit || pressure || !aligned(c.guard, s)
 		// Keep the ACK window open through a gap, unless local safety needs action.
-		lowACK := gap == "" && ack < .85*pre.ack
+		// Once Unsent empties, outer ACK cannot exceed what CAKE feeds through c.path.
+		expectedAck := pre.ack
+		if c.path > 0 && pre.ratio > 0 && s.Unsent <= 4096 {
+			expectedAck = min(pre.ack, float64(c.path)/(8*pre.ratio))
+		}
+		lowACK := gap == "" && ack < .85*expectedAck
 		// Smooth step-down re-baselining once steady state is verified when outer
 		// capacity drops moderately (40%-88%) while TUN stays healthy and queue builds.
 		if c.lastGood != 0 && (c.phase == "hold" || c.phase == "verify") && lowACK && !local && gap == "" && c.rebaselines < 2 &&
@@ -260,12 +269,12 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 			return c.withdraw("policy took over")
 		}
 		// Raising the rate from deep drain (<90%) up to the 90% drain floor
-		// relieves CAKE; if Unsent is already drained and actual queue wait
-		// stays under hardLimit with delay <= waitLimit, allow floor restore.
+		// relieves CAKE; allow restoration when current localOK holds or Unsent
+		// is already drained with bounded local delay/backlog.
 		drainedSafe := s.Unsent == 0 && !c.lowACK && aligned(a, s) &&
-			s.Delay.Seconds() <= waitLimit &&
-			float64(s.Backlog)*s.queueSpan(a).Seconds() <= hardLimit*float64(s.Dequeued-a.Dequeued)
-		if (!localOK || c.localBad) && !drainedSafe || gap != "" || heavyRecovery {
+			s.Delay.Seconds() <= hardLimit &&
+			float64(s.Backlog)*s.queueSpan(a).Seconds() <= 2*hardLimit*float64(s.Dequeued-a.Dequeued)
+		if !localOK && !drainedSafe || gap != "" || heavyRecovery {
 			return c.withdraw("deep drain unsafe")
 		}
 		if s.paused || c.lowACK {
@@ -280,7 +289,8 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 			}
 		}
 		c.path, c.window, c.response = pre.rate(.9), nil, "unknown"
-		c.localBad = false
+		c.guard = s
+		c.localBad, c.lossy, c.lossReview = false, false, false
 		c.lowSince = time.Time{}
 		c.zeroSince = time.Time{}
 		return "restore drain floor"
@@ -517,9 +527,7 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 		c.quietSince = s.At
 	} else if c.phase == "verify" {
 		c.rebaselines = 0
-		if c.fastRelax.Before(s.At.Add(15 * time.Second)) {
-			c.fastRelax = s.At.Add(max(15*time.Second, c.probeBackoff))
-		}
+		c.fastRelax = s.At.Add(max(15*time.Second, c.probeBackoff))
 	}
 	c.phase, c.lastGood, c.verifyBy = "hold", c.path, time.Time{}
 	c.deepUntil = time.Time{}

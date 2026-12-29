@@ -1460,3 +1460,25 @@ func TestP1CollapsingDelayDrainGrace(t *testing.T) {
 		}
 	}
 }
+
+func TestP1LoadedSingleZeroBacklogTick(t *testing.T) {
+	c, s, trial := startTrial(t)
+	s.Queue, s.CakeBPS, s.Unsent = "cake/7f01:", trial.Path, 0
+	s.Backlog = 12_000
+	for i := 1; i <= 25; i++ {
+		tickControl(&s, trial.Path/8)
+		s.AppLimited = true
+		if i%6 == 0 {
+			s.Backlog = 0 // instantaneous zero-backlog RTNL snapshot while saturated
+		} else {
+			s.Backlog = 12_000
+		}
+		d := c.Step(s)
+		if d.Path == 0 {
+			t.Fatalf("unexpected withdraw at i=%d: %+v", i, d)
+		}
+		if i >= 6 && d.Reason == "application pause" {
+			t.Fatalf("single zero-backlog tick triggered false application pause at i=%d: %+v", i, d)
+		}
+	}
+}
