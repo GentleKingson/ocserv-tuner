@@ -23,7 +23,7 @@ type diagSocket struct {
 	cookie                     string
 	group                      uint64
 	udp, established, fromProc bool
-	info, cong                 []byte
+	info, cong, bbr            []byte
 	at                         time.Time
 }
 
@@ -48,7 +48,7 @@ func (table diagTable) dump(ctx context.Context, proc string, family, proto byte
 	req[0], req[1] = family, proto
 	order := binary.NativeEndian
 	if proto == syscall.IPPROTO_TCP {
-		req[2] = 1<<1 | 1<<3           // INET_DIAG_INFO and INET_DIAG_CONG
+		req[2] = 1<<1 | 1<<2 | 1<<3    // INET_DIAG_INFO, INET_DIAG_VEGASINFO/BBRINFO, INET_DIAG_CONG
 		order.PutUint32(req[4:], 1<<1) // TCP_ESTABLISHED
 	} else {
 		order.PutUint32(req[4:], ^uint32(0))
@@ -80,7 +80,7 @@ func (table diagTable) dump(ctx context.Context, proc string, family, proto byte
 			}
 			return netip.AddrPortFrom(addr, binary.BigEndian.Uint16(r[port:]))
 		}
-		d := diagSocket{local: endpoint(8, 4), peer: endpoint(24, 6), established: r[1] == 1, udp: proto == syscall.IPPROTO_UDP, info: attrs[2], cong: attrs[4], at: at}
+		d := diagSocket{local: endpoint(8, 4), peer: endpoint(24, 6), established: r[1] == 1, udp: proto == syscall.IPPROTO_UDP, info: attrs[2], cong: attrs[4], bbr: attrs[16], at: at}
 		cookie := uint64(order.Uint32(r[44:])) | uint64(order.Uint32(r[48:]))<<32
 		if cookie != 0 && cookie != ^uint64(0) {
 			d.cookie = strconv.FormatUint(cookie, 16)
@@ -118,6 +118,26 @@ func (d diagSocket) tcp(s *AutoSession) bool {
 	s.TCP = &TCPInfo{
 		CAState: b[1], Unacked: order.Uint32(b[24:]), Cwnd: order.Uint32(b[80:]),
 		BusyUS: order.Uint64(b[168:]), RwndUS: order.Uint64(b[176:]), SndbufUS: order.Uint64(b[184:]),
+	}
+	if minRTT := order.Uint32(b[148:]); minRTT > 0 && minRTT < ^uint32(0) {
+		s.TCP.MinRTTUS = minRTT
+	}
+	if pr := order.Uint64(b[104:]); pr > 0 && pr <= ^uint64(0)/8 {
+		s.TCP.PacingRateBPS = pr * 8
+	}
+	if dr := order.Uint64(b[160:]); dr > 0 && dr <= ^uint64(0)/8 {
+		s.TCP.DeliveryRateBPS = dr * 8
+	}
+	if len(d.bbr) >= 12 {
+		bw := uint64(order.Uint32(d.bbr[0:])) | uint64(order.Uint32(d.bbr[4:]))<<32
+		if bw > 0 && bw <= ^uint64(0)/8 {
+			s.TCP.BBRBwBPS = bw * 8
+		}
+		if s.TCP.MinRTTUS == 0 {
+			if minRTT := order.Uint32(d.bbr[8:]); minRTT > 0 && minRTT < ^uint32(0) {
+				s.TCP.MinRTTUS = minRTT
+			}
+		}
 	}
 	if len(b) >= 232 {
 		s.TCP.SendWindow = new(order.Uint32(b[228:]))

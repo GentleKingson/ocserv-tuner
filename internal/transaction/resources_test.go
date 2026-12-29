@@ -502,7 +502,7 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 	filters = "[]"
 	op.Before, op.Target = "fq_codel", "fq maxrate 240000000"
 	t.Run("AggregateCAKE", func(t *testing.T) {
-		const cake = `[{"kind":"cake","handle":"7f01:","root":true,"options":{"bandwidth":300000,"diffserv":"besteffort","flowmode":"flows","nat":false,"wash":false,"ingress":false,"ack-filter":"disabled","split_gso":true,"rtt":100000,"raw":true,"overhead":0,"fwmark":"0"}}]`
+		const cake = `[{"kind":"cake","handle":"7f01:","root":true,"options":{"bandwidth":300000,"diffserv":"besteffort","flowmode":"flows","nat":false,"wash":false,"ingress":false,"ack-filter":"disabled","split_gso":true,"rtt":200000,"raw":true,"overhead":0,"fwmark":"0"}}]`
 		adapter, trial := a, op
 		trial.Target = "cake 2400000"
 		classes := `[{"class":"cake","handle":"7f01:17e","parent":"7f01:"}]`

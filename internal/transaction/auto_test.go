@@ -46,7 +46,7 @@ func autoSetup(t *testing.T) *autoFixture {
 			if rate == 0 {
 				bandwidth = `"unlimited"`
 			}
-			return fmt.Appendf(nil, `[{"kind":"cake","handle":"7f01:","root":true,"options":{"bandwidth":%s,"diffserv":"besteffort","flowmode":"flows","nat":false,"wash":false,"ingress":false,"ack-filter":"disabled","split_gso":true,"rtt":100000,"raw":true,"overhead":0}}]`, bandwidth), nil
+			return fmt.Appendf(nil, `[{"kind":"cake","handle":"7f01:","root":true,"options":{"bandwidth":%s,"diffserv":"besteffort","flowmode":"flows","nat":false,"wash":false,"ingress":false,"ack-filter":"disabled","split_gso":true,"rtt":200000,"raw":true,"overhead":0}}]`, bandwidth), nil
 		}
 		return []byte(`[{"kind":"fq_codel","handle":"0:","root":true,"options":{"limit":10240,"flows":1024,"quantum":1334,"target":4999,"interval":99999,"memory_limit":33554432,"ecn":true,"drop_batch":64}}]`), nil
 	}}

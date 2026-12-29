@@ -160,6 +160,7 @@ func runClosedLoopSim(sc simScenario, enableControl bool) (simResult, []float64,
 			bbrCycle *= 1.0 - sc.publicLoss*1.5
 		}
 
+		prevBusy, prevSndbuf := busyUS, sndbufUS
 		for range subSteps {
 			var offerBytes float64
 			if demBPS <= 0 {
@@ -283,8 +284,11 @@ func runClosedLoopSim(sc simScenario, enableControl bool) (simResult, []float64,
 		if secDrops == 0 && cakeRateBPS > 0 {
 			tinBytes = dequeuedBytes + uint64(math.Round(cakeBacklog))
 		}
-		if sc.rwndSpikeEvery > 0 && sec%sc.rwndSpikeEvery == 0 {
+		if sc.rwndSpikeEvery > 0 && sec%sc.rwndSpikeEvery == 0 && busyUS-prevBusy >= sc.rwndSpikeUS {
 			rwndUS += sc.rwndSpikeUS
+			if maxSnd := (busyUS - prevBusy) - sc.rwndSpikeUS; sndbufUS-prevSndbuf > maxSnd {
+				sndbufUS = prevSndbuf + maxSnd
+			}
 		}
 
 		var rttExcess time.Duration
@@ -323,12 +327,14 @@ func runClosedLoopSim(sc simScenario, enableControl bool) (simResult, []float64,
 				MemoryLimit: new(uint64(32 << 20)),
 			},
 			TCP: &ocserv.TCPInfo{
-				BusyUS:     busyUS,
-				RwndUS:     rwndUS,
-				SndbufUS:   sndbufUS,
-				CAState:    caState,
-				SendWindow: new(uint32(2_000_000)),
-				TotalRTO:   new(uint16(0)),
+				BusyUS:          busyUS,
+				RwndUS:          rwndUS,
+				SndbufUS:        sndbufUS,
+				CAState:         caState,
+				SendWindow:      new(uint32(2_000_000)),
+				TotalRTO:        new(uint16(0)),
+				MinRTTUS:        uint32(sc.baseRTT.Microseconds()),
+				DeliveryRateBPS: secAcked * 8,
 			},
 			At:         now,
 			TUNAt:      now,
@@ -590,9 +596,44 @@ func TestAutotuneClosedLoopEval(t *testing.T) {
 			res.retentionPct, res.unshapedWaitP50, res.shapedWaitP50, res.unshapedRTTP95, res.shapedRTTP95,
 			res.totalWithdraws, res.withdraws, res.postEventMetric)
 
-		// Universal safety invariant: healthy uncongested link must never be throttled.
-		if sc.name == "S9_Healthy_Uncongested_30M_100ms" && res.firstTrialSec != -1 {
-			t.Fatalf("false trigger on healthy uncongested link at t=%ds", res.firstTrialSec)
+		// Enforce the 5 optimization acceptance gates across all scenarios.
+		switch sc.name {
+		case "S9_Healthy_Uncongested_30M_100ms":
+			if res.firstTrialSec != -1 {
+				t.Fatalf("false trigger on healthy uncongested link at t=%ds", res.firstTrialSec)
+			}
+		case "S1_Steady_10M_150ms_600s_BusyStart":
+			if res.firstVerifySec < 0 || res.firstVerifySec > 40 || res.totalWithdraws != 0 || res.retentionPct < 95.0 || res.shapedWaitP50 > 50 {
+				t.Fatalf("S1 failed gate: %+v", res)
+			}
+		case "S2_Narrowband_3M_220ms_300s_HighRTT":
+			if res.firstVerifySec < 0 || res.firstVerifySec > 40 || res.totalWithdraws != 0 || res.retentionPct < 95.0 || res.shapedWaitP50 > 50 {
+				t.Fatalf("S2 failed gate: %+v", res)
+			}
+		case "S3_ModerateQueue_25M_120ms_BusyStart_350ms":
+			if res.firstVerifySec < 0 || res.firstVerifySec > 40 || res.totalWithdraws != 0 || res.retentionPct < 95.0 || res.shapedWaitP50 > 50 {
+				t.Fatalf("S3 failed gate: %+v", res)
+			}
+		case "S4_StepDown_20M_to_12M_150ms":
+			if res.firstVerifySec < 0 || res.firstVerifySec > 40 || res.withdraws["ACK collapse"] != 0 || res.postDownWaitP95 > 1500 {
+				t.Fatalf("S4 failed gate: %+v", res)
+			}
+		case "S5_StepUp_10M_to_22M_150ms":
+			if res.firstVerifySec < 0 || res.firstVerifySec > 40 || res.stepUpRecSec < 0 || res.stepUpRecSec > 45 || res.totalWithdraws != 0 {
+				t.Fatalf("S5 failed gate: %+v", res)
+			}
+		case "S6_LightLoss_0.8pct_10M_180ms":
+			if res.firstVerifySec < 0 || res.firstVerifySec > 40 || res.totalWithdraws != 0 || res.retentionPct < 95.0 {
+				t.Fatalf("S6 failed gate: %+v", res)
+			}
+		case "S7_DASH_Bursts_15M_120ms_2sPause":
+			if res.firstVerifySec < 0 || res.firstVerifySec > 40 || res.withdraws["no TUN input"] != 0 || res.retentionPct < 95.0 {
+				t.Fatalf("S7 failed gate: %+v", res)
+			}
+		case "S8_MinorRwndJitter_15M_120ms":
+			if res.firstVerifySec < 0 || res.firstVerifySec > 40 || res.totalWithdraws != 0 || res.retentionPct < 95.0 {
+				t.Fatalf("S8 failed gate: %+v", res)
+			}
 		}
 	}
 }

@@ -131,7 +131,7 @@ func Rebuild(q QueueImage) ([][]string, error) {
 		args = append(args, k, strconv.FormatUint(n, 10)+unit)
 	}
 	if q.Tunnel && q.Kind == "cake" {
-		args = append(args, "besteffort", "flows", "rtt", "100ms")
+		args = append(args, "besteffort", "flows", "rtt", "200ms")
 	}
 	if q.Tunnel && q.Kind == "fq" && q.Options["maxrate"] == 0 {
 		// fq retains the previous limit when maxrate is omitted.
@@ -271,12 +271,18 @@ func readQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 		}
 		q.Classes = []byte("[]")
 		// Only recognize the fixed trial profile, never a custom CAKE tree.
-		for k, want := range map[string]string{"diffserv": `"besteffort"`, "flowmode": `"flows"`, "nat": "false", "wash": "false", "ingress": "false", "ack-filter": `"disabled"`, "split_gso": "true", "rtt": "100000", "raw": "true", "overhead": "0"} {
+		// Accept both 200ms (current) and 100ms (pre-upgrade) so active
+		// tunnels survive binary upgrades without failing recovery.
+		for k, want := range map[string]string{"diffserv": `"besteffort"`, "flowmode": `"flows"`, "nat": "false", "wash": "false", "ingress": "false", "ack-filter": `"disabled"`, "split_gso": "true", "raw": "true", "overhead": "0"} {
 			if string(rows[0].Options[k]) != want {
 				return q, fmt.Errorf("unsupported CAKE option %s", k)
 			}
 			delete(rows[0].Options, k)
 		}
+		if rtt := string(rows[0].Options["rtt"]); rtt != "200000" && rtt != "100000" {
+			return q, fmt.Errorf("unsupported CAKE option rtt")
+		}
+		delete(rows[0].Options, "rtt")
 		if string(rows[0].Options["fwmark"]) == `"0"` {
 			delete(rows[0].Options, "fwmark")
 		}

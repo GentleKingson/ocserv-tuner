@@ -155,7 +155,7 @@ func TestPressureKeepsLearningAndSafety(t *testing.T) {
 	s.PauseTrial = false
 	tickControl(&s, 375000)
 	trial := c.Step(s)
-	if trial.Path != 2940000 {
+	if trial.Path != 2550000 {
 		t.Fatal(trial)
 	}
 	s.PauseTrial = true

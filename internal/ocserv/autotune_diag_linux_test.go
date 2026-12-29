@@ -123,14 +123,21 @@ func TestDiagWorker(t *testing.T) {
 	extended := d
 	extended.info = append(b, make([]byte, 32)...)
 	extended.info[1] = 3
-	for i, v := range map[int]uint32{24: 7, 80: 16, 228: 32123} {
+	for i, v := range map[int]uint32{24: 7, 80: 16, 148: 112000, 228: 32123} {
 		binary.NativeEndian.PutUint32(extended.info[i:], v)
 	}
+	binary.NativeEndian.PutUint64(extended.info[104:], 2_000_000)
+	binary.NativeEndian.PutUint64(extended.info[160:], 1_500_000)
 	binary.NativeEndian.PutUint64(extended.info[168:], 123456)
 	binary.NativeEndian.PutUint64(extended.info[184:], 5678)
 	binary.NativeEndian.PutUint16(extended.info[240:], 11)
+	bbr := make([]byte, 20)
+	binary.NativeEndian.PutUint32(bbr[0:], 1_750_000)
+	binary.NativeEndian.PutUint32(bbr[8:], 110000)
+	extended.bbr = bbr
 	full, ok := lookup(extended)
-	if x := full.TCP; !ok || x.CAState != 3 || x.Unacked != 7 || x.Cwnd != 16 || x.BusyUS != 123456 || x.SndbufUS != 5678 || *x.SendWindow != 32123 || *x.TotalRTO != 11 {
+	if x := full.TCP; !ok || x.CAState != 3 || x.Unacked != 7 || x.Cwnd != 16 || x.BusyUS != 123456 || x.SndbufUS != 5678 || *x.SendWindow != 32123 || *x.TotalRTO != 11 ||
+		x.MinRTTUS != 112000 || x.PacingRateBPS != 16_000_000 || x.DeliveryRateBPS != 12_000_000 || x.BBRBwBPS != 14_000_000 {
 		t.Fatal(x)
 	}
 	for _, change := range []func(*diagSocket){

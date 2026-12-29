@@ -37,13 +37,13 @@ func TestDeepSocketQueue(t *testing.T) {
 				r.session.RwndLimited++
 			}
 			views, targets := e.step(r.sample.At, []reading{r}, false)
-			if i == 10 && (views[0].Candidate10BPS != 0 || views[0].ReferenceBPS != 3_000_000) {
+			if i == 9 && (views[0].Candidate10BPS != 0 || views[0].ReferenceBPS != 3_000_000) {
 				t.Fatal(views)
 			}
-			if i >= 2 && views[0].Protocol != "tls" || (i < 10 || limited && i >= 13) && len(targets) != 0 {
+			if i >= 2 && views[0].Protocol != "tls" || (i < 9 || limited && i >= 13) && len(targets) != 0 {
 				t.Fatal(i, views, targets)
 			}
-			if (i >= 10 && (i < 13 || !limited)) && targets["tun0"].Rate != 2940000 {
+			if (i >= 9 && (i < 13 || !limited)) && targets["tun0"].Rate != 2550000 {
 				t.Fatal(views, targets)
 			}
 		}
@@ -55,12 +55,12 @@ func TestIdleRestoresOwnedRoot(t *testing.T) {
 	r := reading{session: ocserv.AutoSession{Device: "tun0", Protocol: "tls", BBR: true, NativeKnown: true}, sample: controlStart()}
 	r.sample.Queue = "fq_codel/0:"
 	r.sample.Unsent = 2_000_000
-	for i := 0; i <= 13; i++ {
+	for i := 0; i <= 11; i++ {
 		tickControl(&r.sample, 375000)
 		r.session.Sent, r.session.Unsent = r.sample.Sent, r.sample.Unsent
 		_, targets := e.step(r.sample.At, []reading{r}, false)
-		if i == 10 {
-			if targets["tun0"].Rate != 2_940_000 {
+		if i == 8 {
+			if targets["tun0"].Rate != 2_550_000 {
 				t.Fatal(targets)
 			}
 			r.sample.Queue = "cake/7f01:"
@@ -233,7 +233,7 @@ func TestIndependentPaths(t *testing.T) {
 			if views[0].RTTDeltaUS != nil || views[1].FairBPS != 0 || targets["fast"].Rate != 0 {
 				t.Fatal(i, views, targets)
 			}
-			if i == 12 && (len(targets) != 1 || targets["slow"].Rate != 2940000 || views[1].RTTDeltaUS == nil || *views[1].RTTDeltaUS != 0) {
+			if i == 12 && (len(targets) != 1 || targets["slow"].Rate != 2550000 || views[1].RTTDeltaUS == nil || *views[1].RTTDeltaUS != 0) {
 				t.Fatal(views, targets)
 			}
 		}
