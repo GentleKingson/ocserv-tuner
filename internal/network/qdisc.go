@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -323,7 +325,11 @@ func readQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 	}
 	_, e = Rebuild(check)
 	if e == nil && q.Tunnel && q.Handle == "0:" {
-		e = checkDefaultQdisc(root, "fq_codel")
+		if allowImplicitFQ {
+			e = checkDefaultQdiscOptional(root, "fq_codel")
+		} else {
+			e = checkDefaultQdisc(root, "fq_codel")
+		}
 	}
 	return q, e
 }
@@ -346,7 +352,25 @@ func checkImplicitFQ(q QueueImage, root string) error {
 			return fmt.Errorf("unsupported option %s", k)
 		}
 	}
-	return checkDefaultQdisc(root, "fq")
+	return checkDefaultQdiscOptional(root, "fq")
+}
+
+// Non-init Linux network namespaces hide /proc/sys/net/core/default_qdisc.
+// Connect-time CAKE preparation never deletes the root back to the default
+// qdisc, so an absent sysctl file in a private netns is safe when the live
+// implicit root has already been verified.
+func checkDefaultQdiscOptional(root, want string) error {
+	kind, err := system.Read(filepath.Join(root, "proc/sys/net/core/default_qdisc"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("cannot verify default_qdisc: %w", err)
+	}
+	if kind != want {
+		return fmt.Errorf("cannot restore %s with default_qdisc %q", want, kind)
+	}
+	return nil
 }
 
 func checkDefaultQdisc(root, want string) error {

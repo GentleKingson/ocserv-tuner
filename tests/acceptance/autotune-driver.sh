@@ -87,6 +87,8 @@ stop_services() {
     systemctl daemon-reload 2>/dev/null || true
 }
 
+ORIG_DEFAULT_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)
+
 cleanup_netns() {
     for p in "${BG_PIDS[@]:-}"; do
         [[ -n $p ]] && kill "$p" 2>/dev/null || true
@@ -98,6 +100,7 @@ cleanup_netns() {
         ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
         ip netns del "$ns" 2>/dev/null || true
     done
+    sysctl -qw "net.core.default_qdisc=$ORIG_DEFAULT_QDISC" 2>/dev/null || true
     rm -rf "$WORK" /var/lib/ocserv-tuner/auto-queues /run/ocserv-tuner /run/ocserv-socket
 }
 
@@ -126,6 +129,8 @@ run_one_mode() {
     mkdir -p "$dir"
     cleanup_netns
     mkdir -p "$WORK" /var/lib/ocserv-tuner /run/ocserv-tuner
+    # default_qdisc is global (init_net only in Linux procfs); set on host and restore on exit.
+    sysctl -qw "net.core.default_qdisc=$DEFAULT_QDISC"
 
     # 1. Build 4 isolated namespaces
     for ns in eval_srv eval_c1 eval_c2 eval_target; do
@@ -159,8 +164,7 @@ run_one_mode() {
     # Server sysctls & NAT inside eval_srv
     ip netns exec eval_srv sysctl -qw \
         net.ipv4.ip_forward=1 \
-        net.ipv4.tcp_congestion_control=bbr \
-        "net.core.default_qdisc=$DEFAULT_QDISC"
+        net.ipv4.tcp_congestion_control=bbr
     ip netns exec eval_srv nft -f - <<'RULES'
 table ip evalnat {
  chain postrouting {
@@ -246,13 +250,19 @@ EOF
 
     if [[ $mode == on ]]; then
         systemctl start ocserv-tuner-autotune.service
-        for _ in {1..30}; do
-            if [[ -S /run/ocserv-tuner/connect.sock ]] && systemctl is-active --quiet ocserv-tuner-autotune.service; then
+        # Wait until connect socket is ready AND resource monitor (PSI/CPU) has warmed up.
+        for _ in {1..40}; do
+            if [[ -S /run/ocserv-tuner/connect.sock ]] && [[ -f /run/ocserv-tuner/autotune.json ]] &&
+               systemctl is-active --quiet ocserv-tuner-autotune.service &&
+               python3 -c 'import json; d=json.load(open("/run/ocserv-tuner/autotune.json")); exit(0 if d.get("Resources",{}).get("Reason","") == "" else 1)' 2>/dev/null; then
                 break
             fi
             sleep 0.5
         done
-        systemctl is-active --quiet ocserv-tuner-autotune.service
+        systemctl is-active --quiet ocserv-tuner-autotune.service || {
+            journalctl -u ocserv-tuner-autotune.service -n 50 --no-pager >&2 || true
+            exit 1
+        }
     fi
 
     # 4. Start autoload origin servers in eval_target
