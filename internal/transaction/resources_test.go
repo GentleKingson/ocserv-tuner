@@ -477,6 +477,15 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 		if _, err := network.ReadQueueAt(ctx, run, "vpns0", root); err == nil {
 			t.Fatal("ignored class")
 		}
+		plainTextRun := func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+			if strings.Join(args, " ") == "-j class show dev vpns0" {
+				return []byte("class htb 1:1 root\n"), nil
+			}
+			return a.Run(ctx, cmd, args...)
+		}
+		if _, err := network.ReadQueueAt(ctx, plainTextRun, "vpns0", root); err == nil {
+			t.Fatal("ignored plain-text class from -j class show")
+		}
 		plain, dumpErr = "", os.ErrPermission
 		if _, err := network.ReadQueueAt(ctx, run, "vpns0", root); !errors.Is(err, os.ErrPermission) {
 			t.Fatal(err)
@@ -493,7 +502,7 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 	filters = "[]"
 	op.Before, op.Target = "fq_codel", "fq maxrate 240000000"
 	t.Run("AggregateCAKE", func(t *testing.T) {
-		const cake = `[{"kind":"cake","handle":"7f01:","root":true,"options":{"bandwidth":300000,"diffserv":"besteffort","flowmode":"flows","nat":false,"wash":false,"ingress":false,"ack-filter":"disabled","split_gso":true,"rtt":100000,"raw":true,"overhead":0,"fwmark":"0"}}]`
+		const cake = `[{"kind":"cake","handle":"7f01:","root":true,"options":{"bandwidth":300000,"diffserv":"besteffort","flowmode":"flows","nat":false,"wash":false,"ingress":false,"ack-filter":"disabled","split_gso":true,"rtt":200000,"raw":true,"overhead":0,"fwmark":"0"}}]`
 		adapter, trial := a, op
 		trial.Target = "cake 2400000"
 		classes := `[{"class":"cake","handle":"7f01:17e","parent":"7f01:"}]`
@@ -537,12 +546,38 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 				if err := adapter.Execute(ctx, en, Undo); err == nil {
 					t.Fatal("removed modified queue")
 				}
+				queue = strings.Replace(cake, `"raw":true`, `"raw":true,"memlimit":4194304`, 1)
+				if err := adapter.Execute(ctx, en, Undo); err == nil {
+					t.Fatal("accepted custom CAKE memlimit")
+				}
+				queue = strings.Replace(cake, `"raw":true`, `"raw":true,"memlimit":8388608`, 1)
+				if err := adapter.Execute(ctx, en, Verify); err != nil {
+					t.Fatalf("rejected 8MiB CAKE memlimit: %v", err)
+				}
 				queue = cake
 			}
 		}
 		if queue != codel {
 			t.Fatal(queue)
 		}
+		// iproute2 6.1 (Ubuntu 24.04 / Debian 12) ignores -j for `tc class show`
+		// and prints plain text directly whenever active CAKE flows exist.
+		classes = "class cake 7f01:17e parent 7f01: \nclass cake 7f01:2a parent 7f01: \n"
+		if err := adapter.Execute(ctx, en, Trial); err != nil {
+			t.Fatal("trial with plain-text CAKE classes:", err)
+		}
+		if err := adapter.Execute(ctx, en, Verify); err != nil {
+			t.Fatal("verify with plain-text CAKE classes:", err)
+		}
+		classes = "class htb 7f01:17e parent 7f01:\n"
+		if err := adapter.Execute(ctx, en, Verify); err == nil {
+			t.Fatal("ignored foreign plain-text class on CAKE")
+		}
+		classes = "class cake 7f01:17e parent 7f01:\n"
+		if err := adapter.Execute(ctx, en, Undo); err != nil {
+			t.Fatal("undo with plain-text CAKE classes:", err)
+		}
+		classes = `[{"class":"cake","handle":"7f01:17e","parent":"7f01:"}]`
 		// A process can die on either side of the kernel's acknowledgement.
 		for _, changed := range []bool{false, true} {
 			store := testStore(t)

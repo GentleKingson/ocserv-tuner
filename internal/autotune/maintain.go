@@ -1,6 +1,7 @@
 package autotune
 
 import (
+	"math"
 	"slices"
 	"time"
 )
@@ -32,8 +33,12 @@ func (c *Control) loaded() bool {
 			queued++
 		}
 	}
+	p := c.recent[len(c.recent)-2]
+	saturated := c.path > 0 && float64(b.Dequeued-p.Dequeued)*8 >= .88*float64(c.path)*b.queueSpan(p).Seconds()
 	// The rate floor belongs to performance verification, not demand detection.
-	return queued >= 3 && b.Backlog > 0 && b.Acked > a.Acked
+	// Tolerate a single instantaneous zero-backlog snapshot when CAKE is actively
+	// dequeuing near its shaped ceiling so step-up probes are not starved.
+	return queued >= 3 && (b.Backlog > 0 || p.Backlog > 0 && saturated) && b.Acked > a.Acked
 }
 
 // A rate change starts a fresh comparison, never a fresh lease.
@@ -41,9 +46,17 @@ func (c *Control) verify(now time.Time, rate uint64, phase string) {
 	c.phase, c.path, c.window = phase, rate, nil
 	c.response = "unknown"
 	c.rechecking = false
-	c.review = now.Add(30 * time.Second)
-	c.verifyBy = now.Add(45 * time.Second)
-	c.relax = now.Add(time.Minute)
+	c.quietSince = time.Time{}
+	if phase == "probe" {
+		c.review = now.Add(10 * time.Second)
+		c.verifyBy = now.Add(20 * time.Second)
+	} else {
+		c.review = now.Add(15 * time.Second)
+		c.verifyBy = now.Add(25 * time.Second)
+	}
+	relax := max(30*time.Second, c.probeBackoff)
+	c.relax = now.Add(relax)
+	c.fastRelax = now.Add(max(15*time.Second, c.probeBackoff))
 }
 
 func (c *Control) settle(s Sample) {
@@ -90,7 +103,7 @@ func (c *Control) supply(a, b Sample) string {
 	return "unknown"
 }
 
-func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering bool) string {
+func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, heavyRecovery bool) string {
 	pre := c.before
 	// Allow two MTU serialization times for the smoothed delay on slow
 	// links. Never infer a shaper rate from an ACK or an unlimited root.
@@ -123,14 +136,15 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 	dt := s.At.Sub(a.At).Seconds()
 	// AQM drops can coexist with good delivery. Allow a bounded local
 	// queue only while a complete, fixed-rate window shows real relief.
+	// Check non-paused samples before calling waiting() to avoid zero-ACK NaN.
 	relieved := dt >= 5 && s.Queue == "cake/7f01:" && c.path >= pre.floor() &&
 		s.Packets-a.Packets >= minReviewPackets && aligned(a, s) &&
 		float64(s.Acked-a.Acked) >= .9*pre.ack*dt &&
 		float64(s.Dequeued-a.Dequeued)*8 >= .9*float64(c.path)*s.queueSpan(a).Seconds() &&
-		waiting(c.recent, 5*time.Second) <= min(.25, .8*c.initialWait) &&
 		!slices.ContainsFunc(c.recent[1:], func(p Sample) bool {
 			return p.paused || p.CakeBPS != c.path || p.TinBytes == nil
-		})
+		}) &&
+		waiting(c.recent, 5*time.Second) <= min(.25, .8*c.initialWait)
 	hardLimit := 2 * waitLimit
 	if relieved && delayLimit < .05 {
 		delayLimit, waitLimit = .05, .1
@@ -158,23 +172,56 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 		pressure := (drops > 0 || marked || growth > packet) && (wait > waitLimit || warn)
 		local := wait > hardLimit || s.Delay.Seconds() > hardLimit || pressure || !aligned(c.guard, s)
 		// Keep the ACK window open through a gap, unless local safety needs action.
-		lowACK := gap == "" && ack < .85*pre.ack
+		// Once Unsent empties, outer ACK over [c.guard, s] cannot exceed buffered
+		// bytes at c.guard plus what CAKE feeds through c.path.
+		expectedAck := expectedAckRate(pre, c.path, c.guard, s, dt.Seconds())
+		lowACK := gap == "" && ack < .85*expectedAck
+		// Smooth step-down re-baselining once steady state is verified when outer
+		// capacity drops moderately (40%-88%) while TUN stays healthy and queue builds.
+		if (c.lastGood != 0 || c.rebaselines > 0) && (c.phase == "hold" || c.phase == "verify") && lowACK && !local && gap == "" && c.rebaselines < 2 &&
+			ack >= .40*pre.ack && s.Unsent > 4096 && s.Unsent > c.guard.Unsent &&
+			float64(s.Unsent)/ack >= .20 {
+			return c.rebaselineDown(s, ack)
+		}
 		lossy := loss >= .05 || loss >= .02 && (response == "unresponsive" || response == "unknown")
 		bad := lowACK || local || lossy
-		if relieved && !local && !lowACK && response != "unknown" && s.Peak.Seconds() <= waitLimit {
+		if relieved && !local && !lowACK && response != "unknown" && (s.Peak.Seconds() <= waitLimit || loss < .03 && response != "unresponsive") {
 			lossy = false // still postpone upward probes on a loss warning
 		}
 		if c.lossReview && (loss >= .02 || response == "unknown" || local || lowACK) {
 			return c.withdraw("sustained shaping loss")
 		}
 		if lossy && c.lossy {
+			// High-RTT CUBIC flows behind a multi-second Unsent buffer need
+			// 2-3 inner RTTs to finish backing off after shaping starts. Grant
+			// bounded grace while Unsent is actively draining and either loss
+			// falls, CAKE delay is below target, or CAKE delay is collapsing.
+			// Never bypass consecutive non-collapsing TUN congestion.
+			unsentDraining := s.Unsent < c.guard.Unsent &&
+				(s.Unsent == 0 ||
+					float64(s.Unsent)/max(ack, 1) <= .85*c.initialWait ||
+					c.guard.Unsent > 0 && float64(c.guard.Unsent-s.Unsent) >= .15*float64(c.guard.Unsent))
+			delayCollapsing := s.Delay > 0 && c.guard.Delay > 0 && s.Delay <= c.guard.Delay/2
+			activeDrainGrace := c.phase == "drain" && c.lossGrace < 3 && s.At.Sub(c.started) < 30*time.Second &&
+				!lowACK && aligned(c.guard, s) && packets >= minReviewPackets &&
+				(!local || !c.localBad || delayCollapsing) &&
+				unsentDraining &&
+				(loss < c.lastLoss || s.Delay.Seconds() <= delayLimit || delayCollapsing)
+			if activeDrainGrace {
+				c.lossGrace++
+				c.lastLoss = loss
+				c.localBad, c.lowACK = local, lowACK
+				c.guard = s
+				c.relax = s.At.Add(time.Minute)
+				return "draining"
+			}
 			// Only a drained, still delivering socket with falling loss and a
 			// measured supply reduction earns one more fixed-rate guard window.
 			crossingDrain := c.phase == "drain" || c.phase == "settle" && c.guard.At.Before(c.window[0].At)
 			drained := !c.zeroSince.IsZero() && s.At.Sub(c.zeroSince) >= 3*time.Second
-			stable := s.CakeBPS == c.path && c.guard.CakeBPS == c.path && c.path >= pre.floor() &&
+			stable := s.CakeBPS == c.path && c.guard.CakeBPS == c.path && c.path >= pre.rate(.85) &&
 				out*8 >= .9*float64(c.path)*s.queueSpan(c.guard).Seconds()
-			quiet := !local && !lowACK && !c.localBad && !c.lowACK && growth <= packet &&
+			quiet := !local && !lowACK && !c.lowACK && growth <= packet &&
 				s.Delay.Seconds() <= delayLimit && s.Peak.Seconds() <= waitLimit
 			if !crossingDrain || !drained || !stable || !quiet || packets < minReviewPackets ||
 				loss >= c.lastLoss || response != "mixed" || s.At.Sub(c.started) >= 45*time.Second {
@@ -201,6 +248,7 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 		}
 		if bad {
 			c.relax = s.At.Add(time.Minute)
+			c.fastRelax = s.At.Add(time.Minute)
 		}
 		if c.lossReview {
 			return "review falling loss"
@@ -220,7 +268,13 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 		if pre.rate(.9) >= minLimit(s.Native, s.Fair) {
 			return c.withdraw("policy took over")
 		}
-		if c.localBad || !localOK || gap != "" || recovering {
+		// Raising the rate from deep drain (<90%) up to the 90% drain floor
+		// relieves CAKE; allow restoration when current localOK holds or Unsent
+		// is already drained with bounded local delay/backlog.
+		drainedSafe := s.Unsent == 0 && !c.lowACK && aligned(a, s) &&
+			s.Delay.Seconds() <= hardLimit &&
+			float64(s.Backlog)*s.queueSpan(a).Seconds() <= 2*hardLimit*float64(s.Dequeued-a.Dequeued)
+		if !localOK && !drainedSafe || gap != "" || heavyRecovery {
 			return c.withdraw("deep drain unsafe")
 		}
 		if s.paused || c.lowACK {
@@ -235,6 +289,8 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 			}
 		}
 		c.path, c.window, c.response = pre.rate(.9), nil, "unknown"
+		c.guard = s
+		c.localBad, c.lossy, c.lossReview = false, false, false
 		c.lowSince = time.Time{}
 		c.zeroSince = time.Time{}
 		return "restore drain floor"
@@ -246,10 +302,12 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 			return c.idle(s, "application limited")
 		}
 		if c.verifyBy.IsZero() && c.phase == "hold" {
-			c.verifyBy = s.At.Add(45 * time.Second)
+			c.verifyBy = s.At.Add(30 * time.Second)
 		}
 		c.lowSince = time.Time{}
+		c.quietSince = time.Time{}
 		c.relax = s.At.Add(time.Minute)
+		c.fastRelax = s.At.Add(time.Minute)
 		if gap != "" {
 			if c.phase == "drain" && remaining <= 0 {
 				return c.withdraw("drain timeout")
@@ -270,14 +328,15 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 	span := s.At.Sub(c.window[0].At)
 	if c.phase == "drain" || c.phase == "settle" {
 		q := waiting(c.window, 5*time.Second)
-		if float64(s.Unsent)*s.At.Sub(c.prev.At).Seconds() >= .25*float64(s.Acked-c.prev.Acked) {
+		if float64(s.Unsent)*s.At.Sub(c.prev.At).Seconds() >= .20*float64(s.Acked-c.prev.Acked) {
 			c.lowSince = time.Time{}
 		} else if c.lowSince.IsZero() {
 			c.lowSince = c.prev.At
 		}
-		empty := !c.zeroSince.IsZero() && s.At.Sub(c.zeroSince) >= 3*time.Second
-		low := !c.lowSince.IsZero() && s.At.Sub(c.lowSince) >= 5*time.Second
-		delivering := float64(s.Acked-a.Acked) >= .85*pre.ack*dt && float64(s.TX-a.TX)*8 >= .9*float64(c.path)*s.tunSpan(a).Seconds()
+		empty := !c.zeroSince.IsZero() && s.At.Sub(c.zeroSince) >= 2*time.Second
+		low := !c.lowSince.IsZero() && s.At.Sub(c.lowSince) >= 3*time.Second
+		expectedAck := expectedAckRate(pre, c.path, a, s, dt)
+		delivering := float64(s.Acked-a.Acked) >= .85*expectedAck*dt && float64(s.TX-a.TX)*8 >= .9*float64(c.path)*s.tunSpan(a).Seconds()
 		if remaining <= 0 && !c.extended && c.phase == "drain" && q > steadyWaitSeconds && s.Unsent > 0 && localOK && !unsafe && span >= 10*time.Second {
 			w := summarize(c.recent)
 			slope, now := c.drainSlope(s)
@@ -313,29 +372,38 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 				}
 				return "settling"
 			}
-			if span < 5*time.Second && !empty || q > 1 || q > .8*c.initialWait || c.extended && q > steadyWaitSeconds {
+			if span < 3*time.Second && !empty || q > 1 || q > .8*c.initialWait || c.extended && q > steadyWaitSeconds {
 				return c.withdraw("drain incomplete")
 			}
-			rate := max(c.path, pre.floor())
+			steady := max(pre.rate(.97), pre.floor())
+			if steady >= pre.rate(1) {
+				steady = pre.floor()
+			}
+			rate := max(c.path, steady)
 			if rate >= minLimit(s.Native, s.Fair) {
 				return c.withdraw("policy took over")
 			}
-			if recovering && rate > c.path {
+			if heavyRecovery && rate > c.path {
 				return c.withdraw("TCP recovery during drain")
 			}
 			c.verify(s.At, rate, "verify")
 			return "verify steady rate"
 		}
-		if !recovering && !c.extended && !s.At.Before(c.review) && span >= 9*time.Second && remaining >= 5*time.Second {
-			c.review = s.At.Add(10 * time.Second)
-			slope, now := c.drainSlope(s)
+		if !heavyRecovery && !c.extended && !s.At.Before(c.review) && span >= 5*time.Second && remaining >= 5*time.Second {
+			c.review = s.At.Add(5 * time.Second)
 			w := summarize(c.recent)
-			late := slope > 0 && now-steadyWaitSeconds*w.ack > slope*remaining.Seconds()
-			if q > 1 && late && c.response == "responsive" && !unsafe && localOK && w.ack >= .9*pre.ack && w.tx*8 >= .9*float64(c.path) && w.peak <= waitLimit && w.delay <= delayLimit {
-				next := max(pre.rate(.8), c.path-pre.rate(.05))
+			var slope, now float64
+			hasSlope := span >= 9*time.Second
+			if hasSlope {
+				slope, now = c.drainSlope(s)
+			}
+			late := hasSlope && slope > 0 && now-steadyWaitSeconds*w.ack > slope*remaining.Seconds()
+			flat := q > 0.35 && (!hasSlope && s.Unsent >= c.window[0].Unsent || hasSlope && slope <= 0)
+			if (q > 1 && late || flat) && c.response != "unresponsive" && !unsafe && localOK && w.ack >= .88*pre.ack && w.tx*8 >= .88*float64(c.path) && w.peak <= waitLimit && w.delay <= delayLimit {
+				next := max(pre.rate(.85), c.path-pre.rate(.05))
 				if next < c.path && (next >= pre.rate(.9) || c.deepUntil.IsZero() || s.At.Before(c.deepUntil)) {
 					if next < pre.rate(.9) && c.deepUntil.IsZero() {
-						c.deepUntil = s.At.Add(20 * time.Second)
+						c.deepUntil = s.At.Add(15 * time.Second)
 					}
 					c.path, c.window, c.response = next, nil, "unknown"
 					return "deepen drain"
@@ -344,24 +412,87 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 		}
 		return "draining"
 	}
-	if c.phase == "probe" && span >= 5*time.Second && waiting(c.window, 5*time.Second) > .5 {
-		growing := true
-		for i := len(c.window) - 1; i > 0 && s.At.Sub(c.window[i].At) < 5*time.Second; i-- {
+	if c.phase == "probe" && span >= 3*time.Second {
+		pw := waiting(c.window, 5*time.Second)
+		growing3 := len(c.window) >= 4
+		for i := len(c.window) - 1; growing3 && i > len(c.window)-4; i-- {
 			if c.window[i].Unsent <= c.window[i-1].Unsent {
-				growing = false
+				growing3 = false
+			}
+		}
+		rttSpike := c.baseline > 0 && s.Unsent > 4096 && s.RTT-c.baseline > max(20*time.Millisecond, c.baseline/4)
+		if growing3 && (s.Unsent > 32768 || pw > .10 || rttSpike) || pw > .5 {
+			return c.rollbackProbe(s)
+		}
+	}
+	// Fast step-down detection in hold: if outer ACK drops to 40%-85% of pre.ack
+	// for 3 consecutive seconds with monotonically growing Unsent (>= 300ms) while
+	// TUN stays healthy, re-baseline immediately instead of waiting for 5s guard.
+	if c.phase == "hold" && c.lastGood != 0 && c.rebaselines < 2 && gap == "" && localOK && len(c.recent) >= 4 {
+		r0 := c.recent[len(c.recent)-4]
+		rdt := s.At.Sub(r0.At).Seconds()
+		growing3 := true
+		for i := len(c.recent) - 1; i > len(c.recent)-4; i-- {
+			if c.recent[i].Unsent <= c.recent[i-1].Unsent || c.recent[i].paused {
+				growing3 = false
 				break
 			}
 		}
-		if growing {
-			c.verify(s.At, c.lastGood, "verify")
-			return "probe rollback"
+		if growing3 && rdt >= 2.5 && s.Acked > r0.Acked {
+			ack3 := float64(s.Acked-r0.Acked) / rdt
+			if ack3 >= .40*pre.ack && ack3 < .85*pre.ack && s.Unsent > 4096 && float64(s.Unsent)/ack3 >= .30 {
+				return c.rebaselineDown(s, ack3)
+			}
 		}
 	}
-	if valid < 30*time.Second || s.At.Before(c.review) || unsafe {
+	outerQuiet := s.Unsent <= 4096 && (c.baseline == 0 || s.RTT <= c.baseline+max(12*time.Millisecond, c.baseline/8))
+	cakeSat := s.Queue == "cake/7f01:" && dt >= 5 &&
+		float64(s.Dequeued-a.Dequeued)*8 >= .92*float64(c.path)*s.queueSpan(a).Seconds()
+	bbrHeadroom := s.TCP != nil &&
+		(s.TCP.BBRBwBPS > 0 && float64(s.TCP.BBRBwBPS)*pre.ratio > 1.08*float64(c.path) ||
+			s.TCP.DeliveryRateBPS > 0 && float64(s.TCP.DeliveryRateBPS)*pre.ratio > 1.08*float64(c.path))
+	if c.phase == "hold" && !unsafe && !recovering {
+		if outerQuiet && (cakeSat || bbrHeadroom) {
+			if c.quietSince.IsZero() {
+				c.quietSince = s.At
+			}
+		} else {
+			c.quietSince = time.Time{}
+		}
+		needQuiet := 10 * time.Second
+		if c.stepUpStreak >= 1 {
+			needQuiet = 3 * time.Second
+		}
+		if !c.quietSince.IsZero() && s.At.Sub(c.quietSince) >= needQuiet &&
+			!s.At.Before(c.fastRelax) && valid >= 10*time.Second {
+			return c.startStepUpProbe(s)
+		}
+	}
+	needValid := 15 * time.Second
+	if c.phase == "probe" {
+		needValid = 8 * time.Second
+		if c.stepUpStreak >= 1 {
+			needValid = 6 * time.Second
+		}
+	} else if c.phase == "verify" && c.lastGood != 0 && c.path == c.lastGood && s.Unsent <= 65536 {
+		needValid = 8 * time.Second
+	}
+	if valid < needValid || s.At.Before(c.review) || unsafe {
 		return "monitoring"
 	}
 	w := summarize(c.window)
-	if reason := c.reject(w, delayLimit, waitLimit); reason != "" {
+	wasProbe := c.phase == "probe"
+	if wasProbe && w.tx*8 < .90*float64(c.path) && s.Unsent <= 4096 && s.Backlog == 0 {
+		return c.withdraw("release")
+	}
+	// An upward probe only succeeds if outer socket queue did not build.
+	if wasProbe && (s.Unsent > max(4096, c.window[0].Unsent+8192) || waiting(c.window, 5*time.Second) > .05) {
+		return c.rollbackProbe(s)
+	}
+	if reason := c.reject(w, delayLimit, waitLimit, hardLimit); reason != "" {
+		if wasProbe && (reason == "socket queue persists" || reason == "RTT regression" || reason == "TUN delay" || reason == "TUN backlog" || reason == "TUN growing") {
+			return c.rollbackProbe(s)
+		}
 		return c.withdraw(reason)
 	}
 	if w.lastOutlier {
@@ -374,13 +505,44 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 		return "delivery recheck"
 	}
 	c.rechecking = false
+	if wasProbe {
+		c.stepUpStreak++
+		c.probeBackoff = 0
+		if w.ack > c.before.ack {
+			c.before.ack = w.ack
+		}
+		if w.tx > c.before.tx {
+			c.before.tx = w.tx
+		}
+		if w.ratio > 0 {
+			c.before.ratio = w.ratio
+		}
+		c.lastGood = c.path
+		c.deadline = s.At.Add(5 * time.Minute)
+		// Chain next step-up probe immediately while outer link stays completely
+		// quiet and CAKE remains saturated (rapid step-up tracking).
+		if outerQuiet && (cakeSat || bbrHeadroom) && !recovering {
+			return c.startStepUpProbe(s)
+		}
+		c.fastRelax = s.At.Add(5 * time.Second)
+		c.quietSince = s.At
+	} else if c.phase == "verify" {
+		c.rebaselines = 0
+		c.fastRelax = s.At.Add(max(15*time.Second, c.probeBackoff))
+	}
 	c.phase, c.lastGood, c.verifyBy = "hold", c.path, time.Time{}
+	c.deepUntil = time.Time{}
+	c.deadline = s.At.Add(5 * time.Minute) // healthy rolling lease renewal
 	c.review = s.At.Add(10 * time.Second)
-	if c.path >= pre.rate(1) {
+	// Release only when shaping is no longer binding (no local queue and zero outer backlog).
+	if c.stepUpStreak >= 2 && s.Unsent <= 4096 && s.Backlog == 0 && w.delay < .001 {
 		return c.withdraw("release")
 	}
 	if !recovering && !s.At.Before(c.relax) {
-		next := min(pre.rate(1), c.path+pre.rate(.02))
+		next := uint64(math.Ceil(float64(c.path)*1.04/8)) * 8
+		if next <= c.path {
+			next = c.path + 8
+		}
 		if next >= minLimit(s.Native, s.Fair) {
 			return c.withdraw("policy took over")
 		}
@@ -388,6 +550,74 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering b
 		return "probe higher rate"
 	}
 	return "verified"
+}
+
+func (c *Control) rollbackProbe(s Sample) string {
+	c.probeBackoff = min(35*time.Second, max(25*time.Second, c.probeBackoff+10*time.Second))
+	c.stepUpStreak = 0
+	c.verify(s.At, c.lastGood, "verify")
+	if s.Unsent <= 65536 {
+		c.review = s.At.Add(8 * time.Second)
+	}
+	return "probe rollback"
+}
+
+func (c *Control) startStepUpProbe(s Sample) string {
+	steps := [...]float64{0.06, 0.16, 0.25, 0.30}
+	frac := steps[min(c.stepUpStreak, len(steps)-1)]
+	next := uint64(math.Ceil(float64(c.path)*(1+frac)/8)) * 8
+	if next <= c.path {
+		next = c.path + 8
+	}
+	if next >= minLimit(s.Native, s.Fair) {
+		return c.withdraw("policy took over")
+	}
+	c.verify(s.At, next, "probe")
+	if c.stepUpStreak >= 1 {
+		c.review = s.At.Add(6 * time.Second)
+		c.verifyBy = s.At.Add(15 * time.Second)
+	}
+	return "probe higher rate"
+}
+
+func (c *Control) rebaselineDown(s Sample, ack float64) string {
+	ratio := c.before.ratio
+	if ratio <= 0 {
+		ratio = 1
+	}
+	qNew := float64(s.Unsent) / ack
+	c.before.ack = ack
+	c.before.tx = ack * ratio
+	c.before.queued = max(qNew, .5)
+	c.initialWait = max(qNew, .25)
+	frac := min(0.15, max(0.08, qNew/8.0))
+	next := max(c.before.rate(.85), c.before.rate(1-frac))
+	if next >= minLimit(s.Native, s.Fair) {
+		return c.withdraw("policy took over")
+	}
+	c.phase, c.path, c.window = "drain", next, nil
+	c.lastGood = 0
+	c.started, c.guard = s.At, s
+	c.review = s.At.Add(5 * time.Second)
+	c.verifyBy = time.Time{}
+	c.lowACK, c.localBad, c.lossy, c.lossReview = false, false, false, false
+	c.lossGrace, c.extended, c.rechecking = 0, false, false
+	c.zeroSince, c.lowSince, c.quietSince = time.Time{}, time.Time{}, time.Time{}
+	c.response = "unknown"
+	c.supplyBefore = c.before.tx
+	if len(c.recent) >= 2 {
+		if dt := s.tunSpan(c.recent[0]).Seconds(); dt > 0 && s.TX > c.recent[0].TX {
+			c.supplyBefore = max(c.supplyBefore, float64(s.TX-c.recent[0].TX)/dt)
+		}
+	}
+	c.rebaselines++
+	c.stepUpStreak = 0
+	if next < c.before.rate(.90) {
+		c.deepUntil = s.At.Add(15 * time.Second)
+	} else {
+		c.deepUntil = time.Time{}
+	}
+	return "rebaseline down"
 }
 
 // Compare adjacent five-second medians at their actual midpoints.
@@ -398,7 +628,7 @@ func (c *Control) drainSlope(s Sample) (float64, float64) {
 	return (old - now) / (s.At.Sub(start.At).Seconds() / 2), now
 }
 
-func (c *Control) reject(w comparison, delayLimit, waitLimit float64) string {
+func (c *Control) reject(w comparison, delayLimit, waitLimit, hardLimit float64) string {
 	pre := c.before
 	switch {
 	case w.invalid:
@@ -413,7 +643,7 @@ func (c *Control) reject(w comparison, delayLimit, waitLimit float64) string {
 		return "socket queue persists"
 	case w.rtt-pre.rtt > max(.01, .1*pre.rtt):
 		return "RTT regression"
-	case !w.delays || w.delay > delayLimit || w.peak > waitLimit:
+	case !w.delays || w.delay > delayLimit || w.peak > waitLimit || w.maxPeak > hardLimit:
 		return "TUN delay"
 	case pre.delays && pre.cakeBPS == w.cakeBPS && (w.delay > pre.delay || w.peak > pre.peak):
 		return "TUN delay regression"
@@ -434,7 +664,12 @@ func (c *Control) reject(w comparison, delayLimit, waitLimit float64) string {
 			durations[age] += dt
 		}
 	}
+	allBuckets := true
 	for i := range buckets {
+		if durations[i] <= 0 {
+			allBuckets = false
+			continue
+		}
 		buckets[i] /= durations[i]
 		backlog[i] /= durations[i]
 	}
@@ -443,11 +678,26 @@ func (c *Control) reject(w comparison, delayLimit, waitLimit float64) string {
 		return "TUN backlog"
 	}
 	// Slower dequeues can inflate estimated wait at constant queue depth.
-	// Require growth beyond one packet of sampling jitter as well.
+	// Require meaningful absolute and relative delay/backlog growth to avoid
+	// false withdrawals on stationary healthy CAKE queues.
 	packet := float64(last.Dequeued-first.Dequeued) / float64(last.Packets-first.Packets)
-	if buckets[0] > buckets[1] && buckets[1] > buckets[2] &&
-		backlog[0] > backlog[1] && backlog[1] > backlog[2] && backlog[0]-backlog[2] > packet {
+	if allBuckets &&
+		buckets[0] > buckets[1] && buckets[1] > buckets[2] &&
+		buckets[0] > max(.010, .5*delayLimit) &&
+		buckets[0]-buckets[2] > max(.005, .20*delayLimit) &&
+		backlog[0] > backlog[1] && backlog[1] > backlog[2] &&
+		backlog[0]-backlog[2] > max(2*packet, .25*backlog[2]) {
 		return "TUN growing"
 	}
 	return ""
+}
+
+// expectedAckRate bounds the expected outer ACK rate over [start, s] by what
+// was already buffered in the outer socket at start plus what CAKE can feed
+// through path when the outer socket has drained empty at s.
+func expectedAckRate(pre comparison, path uint64, start, s Sample, dt float64) float64 {
+	if path > 0 && pre.ratio > 0 && s.Unsent <= 4096 && dt > 0 {
+		return min(pre.ack, float64(start.Unsent)/dt+float64(path)/(8*pre.ratio))
+	}
+	return pre.ack
 }

@@ -27,6 +27,7 @@ type Sample struct {
 	TX, Drops, Packets, Backlog, Native, Fair uint64
 	Dequeued, DeviceDrops                     uint64
 	exit                                      string
+	PathKey                                   string
 	paused                                    bool // exclude this interval from demand time, never from safety counters
 	Queue                                     string
 	Delay, Peak                               time.Duration
@@ -117,6 +118,12 @@ type Control struct {
 	lastLoss                                    float64
 	lossReview                                  bool
 	retry                                       trialFailure
+	rebaselines                                 int
+	stepUpStreak                                int
+	probeBackoff                                time.Duration
+	fastRelax                                   time.Time
+	quietSince                                  time.Time
+	lossGrace                                   int
 }
 
 type trialFailure struct {
@@ -131,8 +138,17 @@ type trialFailure struct {
 func (c *Control) Step(s Sample) Decision {
 	c.candidate10 = 0
 	c.demandPaused = false
+	if s.exit == "" && s.PathKey != "" {
+		s.exit = s.PathKey
+	}
 	if s.TCP != nil && c.prev.TCP != nil {
-		s.RwndLimited = s.TCP.RwndUS > c.prev.TCP.RwndUS
+		if s.TCP.BusyUS >= c.prev.TCP.BusyUS && s.TCP.RwndUS >= c.prev.TCP.RwndUS {
+			busy := s.TCP.BusyUS - c.prev.TCP.BusyUS
+			rwnd := s.TCP.RwndUS - c.prev.TCP.RwndUS
+			s.RwndLimited = rwnd > 0 && rwnd <= busy && rwnd*5 >= busy
+		} else {
+			s.RwndLimited = false
+		}
 	}
 	changed := s.exit != c.prev.exit || s.MTU != c.prev.MTU || !s.Eligible || s.Native != c.prev.Native || s.Fair != c.prev.Fair
 	reason := c.advance(s)
@@ -199,7 +215,7 @@ func (c *Control) advance(s Sample) string {
 		return c.withdraw("receive window limited")
 	case s.Limited:
 		return c.withdraw("native rate limited")
-	case s.DeviceDrops > p.DeviceDrops:
+	case s.DeviceDrops > p.DeviceDrops && (c.path != 0 || s.Unsent <= 4096):
 		return c.withdraw("TUN device drop")
 	case !s.QueueValid || s.Queue == "" || (s.DelayValid && (s.Delay < 0 || s.Peak < 0)):
 		return c.withdraw("invalid queue metrics")
@@ -222,7 +238,7 @@ func (c *Control) advance(s Sample) string {
 	c.changed = false
 	if s.Queue != p.Queue || !p.QueueValid {
 		// A replacement starts a new counter epoch. Never subtract across it.
-		if changed || c.resumeRate != 0 && p.Queue == "cake/7f01:" && s.Queue == "fq_codel/0:" {
+		if changed || c.resumeRate != 0 && p.Queue == "cake/7f01:" && (s.Queue == "fq_codel/0:" || s.Queue == "fq/0:") {
 			c.guard = s
 			return "queue transition"
 		}
@@ -239,29 +255,51 @@ func (c *Control) advance(s Sample) string {
 		if b.BusyUS < a.BusyUS || b.RwndUS < a.RwndUS || b.SndbufUS < a.SndbufUS || rwnd > busy || sndbuf > busy-rwnd {
 			return c.withdraw("invalid TCP timers")
 		}
-		// A closed window, consecutive pressure or a majority of busy time
-		// blocked by the receiver cannot support a path capacity estimate.
-		if b.SendWindow != nil && *b.SendWindow == 0 || rwnd > 0 && (p.RwndLimited || rwnd >= busy-rwnd) {
+		rwndSig := rwnd > 0 && rwnd*5 >= busy
+		// A closed window, consecutive significant pressure (>=20% busy time),
+		// or a majority of busy time blocked by the receiver cannot support a
+		// path capacity estimate. Ignore microsecond-level jitter.
+		if b.SendWindow != nil && *b.SendWindow == 0 || rwnd > 0 && rwnd >= busy-rwnd || rwndSig && p.RwndLimited {
 			return c.withdraw("receive window limited")
 		}
 		bufferBound = sndbuf > 0 && sndbuf >= busy-sndbuf
 		switch {
 		case a.TotalRTO != nil && b.TotalRTO != nil && *a.TotalRTO != *b.TotalRTO:
 			gap = "TCP recovery"
-		case rwnd > 0:
+		case rwndSig:
 			gap = "receive window pause"
 		}
 	}
+	tunBackpressure := false
 	if s.TX == p.TX {
-		return c.withdraw("no TUN input")
+		drainingTail := s.Unsent == 0 || (s.Unsent < p.Unsent && s.Acked > p.Acked)
+		if (c.path == 0 || c.phase == "drain" && s.At.Sub(c.started) <= 5*time.Second) && s.Unsent > 4096 && drainingTail && s.Sent > p.Sent {
+			// Unshaped or newly-shaped ocserv workers can pause reading tun_fd
+			// while pre-existing outer TCP SO_SNDBUF drains. Keep the window across
+			// bounded gaps instead of aborting on the first tick.
+			tunBackpressure = true
+			if gap == "" {
+				gap = "TUN backpressure"
+			}
+		} else if drainingTail {
+			return c.idle(s, "idle tunnel")
+		} else {
+			return c.withdraw("no TUN input")
+		}
 	}
-	if s.Packets == p.Packets || s.Dequeued == p.Dequeued {
+	if !tunBackpressure && (s.Packets == p.Packets || s.Dequeued == p.Dequeued) {
 		return c.withdraw("missing packet evidence")
 	}
 	// Linux TCP_CA_Recovery can still deliver new data. Loss and recovery
 	// without forward progress keep the original bounded pause.
 	if s.TCP != nil && (s.TCP.CAState >= 4 || recovering && (s.Sent == p.Sent || s.Acked == p.Acked || s.Segments == p.Segments)) {
 		gap = "TCP recovery"
+	}
+	heavyRecovery := recovering
+	if recovering && gap == "" && s.Sent > p.Sent && s.Acked > p.Acked && s.Segments > p.Segments {
+		if float64(s.Retrans-p.Retrans) < 0.03*float64(s.Segments-p.Segments) {
+			heavyRecovery = false
+		}
 	}
 	if gap == "" {
 		switch {
@@ -281,6 +319,9 @@ func (c *Control) advance(s Sample) string {
 			c.gapUntil = p.At.Add(2 * min(2500*time.Millisecond, max(time.Second, s.RTT)))
 		}
 		if !s.At.Before(c.gapUntil) {
+			if tunBackpressure {
+				return c.idle(s, "idle tunnel")
+			}
 			return c.withdraw("no TCP progress")
 		}
 	} else {
@@ -348,7 +389,7 @@ func (c *Control) advance(s Sample) string {
 		}
 	}
 	if c.path != 0 {
-		return c.manage(s, valid, gap, recovering)
+		return c.manage(s, valid, gap, recovering, heavyRecovery)
 	}
 	if s.PauseTrial {
 		return "resource pressure"
@@ -356,17 +397,19 @@ func (c *Control) advance(s Sample) string {
 	if s.paused {
 		return gap
 	}
+	q := waiting(c.window, 5*time.Second)
 	learn := 8 * time.Second
 	if c.resumeRate != 0 {
 		learn = 5 * time.Second
 		if c.resumeGood != 0 {
 			learn = 3 * time.Second
 		}
+	} else if valid >= 6*time.Second && valid < 8*time.Second && q >= 0.30 && (c.pressure >= 2 || c.deepQueue >= 6*time.Second) {
+		learn = 6 * time.Second
 	}
 	if valid < learn {
 		return "sampling"
 	}
-	q := waiting(c.window, 5*time.Second)
 	if q < trialWait.Seconds() {
 		return "sampling"
 	}
@@ -395,12 +438,14 @@ func (c *Control) advance(s Sample) string {
 	if valid >= 10*time.Second && w.stable && w.ack*w.ratio < 1<<61 {
 		c.candidate10 = w.rate(1)
 	}
-	if recovering {
+	if heavyRecovery {
 		return "learning during TCP recovery"
 	}
 	resume := c.resumeRate != 0 && w.stable && math.Abs(w.ack*w.ratio*8/float64(c.resumeRate)-1) <= .1
 	if !resume && valid < 10*time.Second {
-		if c.resumeRate != 0 || q < 1 || c.deepQueue < 8*time.Second || !consistentBlocks(learned) {
+		fastDeep := q >= 1 && c.deepQueue >= 6*time.Second
+		fastMod := q >= 0.30 && c.pressure >= 2
+		if c.resumeRate != 0 || (!fastDeep && !fastMod) || !consistentBlocks(learned) {
 			return "sampling"
 		}
 	} else if !resume && (!w.stable || w.blocks < 2) {
@@ -409,7 +454,7 @@ func (c *Control) advance(s Sample) string {
 		}
 		w = summarize(c.window)
 	}
-	if !w.stable || w.ack*w.ratio >= 1<<61 || !w.delays && s.Queue != "fq_codel/0:" {
+	if !w.stable || w.ack*w.ratio >= 1<<61 || !w.delays && s.Queue != "fq_codel/0:" && s.Queue != "fq/0:" {
 		return "no stable reference"
 	}
 	if c.retry.backoff != 0 {
@@ -424,8 +469,18 @@ func (c *Control) advance(s Sample) string {
 	if .95*w.tx > .99*w.ack*w.ratio || w.rate(.98) >= bound(s.Fair) {
 		return "no feasible steady rate"
 	}
-	// A deep socket alone says nothing about how the source reacts to loss.
+	// Decouple short-term adaptive drain (85%-96% based on queue depth) from
+	// the >=95% steady rate restored once the outer socket queue drains.
+	steady := max(w.rate(.97), w.floor())
 	cut := max(w.rate(.98), w.floor())
+	if q > 0.35 {
+		frac := min(0.15, max(0.04, q/12.0))
+		floor := w.rate(.85)
+		if !c.deepUntil.IsZero() && c.deepUntil.Sub(s.At) < 10*time.Second {
+			floor = w.rate(.90)
+		}
+		cut = min(steady, max(floor, w.rate(1-frac)))
+	}
 	if cut >= w.rate(1) || float64(cut) >= w.tx*8 || cut >= bound(s.Fair) {
 		return "already limited"
 	}
@@ -434,12 +489,15 @@ func (c *Control) advance(s Sample) string {
 	}
 	c.resumeRate, c.resumeGood = 0, 0
 	c.before, c.path, c.phase = w, cut, "drain"
+	if cut < w.rate(.90) && c.deepUntil.IsZero() {
+		c.deepUntil = s.At.Add(15 * time.Second)
+	}
 	// Compare like-sized supply windows. A burst early in learning can
 	// inflate the delivery reference without being a response to shaping.
 	a := short(5 * time.Second)[0]
 	c.supplyBefore = min(w.tx, float64(s.TX-a.TX)/s.tunSpan(a).Seconds())
 	c.initialWait, c.started, c.guard = q, s.At, s
-	c.review = s.At.Add(10 * time.Second)
+	c.review = s.At.Add(5 * time.Second)
 	if c.deadline.IsZero() {
 		c.deadline = s.At.Add(5 * time.Minute)
 	}
@@ -457,8 +515,12 @@ func consistentBlocks(samples []Sample) bool {
 		return false
 	}
 	last := samples[len(samples)-1]
+	half := 4 * time.Second
+	if last.At.Sub(samples[0].At) < 8*time.Second {
+		half = 3 * time.Second
+	}
 	for i, s := range samples {
-		if s.At.Sub(samples[0].At) >= 4*time.Second && last.At.Sub(s.At) >= 4*time.Second {
+		if s.At.Sub(samples[0].At) >= half && last.At.Sub(s.At) >= half {
 			a, b := summarize(samples[:i+1]), summarize(samples[i:])
 			return a.stable && b.stable && math.Abs(b.ack*b.ratio/(a.ack*a.ratio)-1) <= .1
 		}
@@ -488,6 +550,13 @@ func trialBacklog(unsent, previous uint64, ackBytesPerSecond float64) (high, dra
 }
 
 func (c *Control) observe(s Sample, ack float64) {
+	// Seed RTT baseline from kernel tcp_info.tcpi_min_rtt on busy starts so
+	// moderate congestion (150-500ms) is not blind while Unsent is non-zero.
+	if c.baseline == 0 && s.TCP != nil && s.TCP.MinRTTUS > 0 {
+		if minRTT := time.Duration(s.TCP.MinRTTUS) * time.Microsecond; minRTT <= s.RTT {
+			c.baseline = minRTT
+		}
+	}
 	rise := max(15*time.Millisecond, c.baseline/4)
 	high := c.baseline > 0 && s.RTT-c.baseline >= rise
 	if s.Unsent <= 4096 && s.Backlog == 0 {
@@ -524,11 +593,11 @@ func (c *Control) observe(s Sample, ack float64) {
 }
 
 type comparison struct {
-	blocks                                   int
-	cakeBPS                                  uint64
-	ack, tx, ratio, queued, rtt, delay, peak float64
-	stable, delays                           bool
-	invalid, lastOutlier                     bool
+	blocks                                            int
+	cakeBPS                                           uint64
+	ack, tx, ratio, queued, rtt, delay, peak, maxPeak float64
+	stable, delays                                    bool
+	invalid, lastOutlier                              bool
 }
 
 func (w comparison) rate(fraction float64) uint64 {
@@ -562,6 +631,7 @@ func summarize(samples []Sample) comparison {
 		stable:  true,
 		delays:  true,
 	}
+	var peaks []float64
 	block := a
 	for i, s := range samples[1:] {
 		p := samples[i]
@@ -571,7 +641,9 @@ func summarize(samples []Sample) comparison {
 		w.rtt += s.RTT.Seconds() * weight
 		w.delays = w.delays && s.DelayValid
 		w.delay += s.Delay.Seconds() * (s.queueSpan(p).Seconds() / b.queueSpan(a).Seconds())
-		w.peak = max(w.peak, s.Peak.Seconds())
+		pk := s.Peak.Seconds()
+		w.maxPeak = max(w.maxPeak, pk)
+		peaks = append(peaks, pk)
 		// Batch jitter from ACK compression and worker reads. Fold a short
 		// final interval into the last block instead of ignoring it.
 		span := s.At.Sub(block.At).Seconds()
@@ -592,13 +664,28 @@ func summarize(samples []Sample) comparison {
 		w.stable = w.stable && !outlier && !w.invalid
 		block = s
 	}
+	if len(peaks) >= 10 {
+		slices.Sort(peaks)
+		w.peak = peaks[(95*len(peaks)-1)/100]
+	} else {
+		w.peak = w.maxPeak
+	}
 	return w
 }
 
 // waiting estimates seconds of unsent data at the recent ACK rate.
 func waiting(samples []Sample, span time.Duration) float64 {
+	if len(samples) < 2 {
+		return 0
+	}
 	size, a := medianQueue(samples, span)
+	if size == 0 {
+		return 0
+	}
 	b := samples[len(samples)-1]
+	if b.Acked <= a.Acked {
+		return math.Inf(1)
+	}
 	return size * b.At.Sub(a.At).Seconds() / float64(b.Acked-a.Acked)
 }
 

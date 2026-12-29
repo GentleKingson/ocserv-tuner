@@ -1,12 +1,22 @@
 package autotune
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
 	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/ocserv"
 	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
 )
+
+func pathFingerprint(exit string) string {
+	if exit == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(exit))
+	return hex.EncodeToString(sum[:8])
+}
 
 // Status is deliberately separate from the private sampling data.
 type Status struct {
@@ -25,6 +35,7 @@ type SessionStatus struct {
 	TCPAt, TUNAt, QueueAt                                                time.Time       `json:",omitzero"`
 	UDPStart, UDPEnd                                                     time.Time       `json:",omitzero"`
 	UDPState                                                             string          `json:",omitzero"`
+	PathKey                                                              string          `json:",omitempty"`
 	PreviousPhase, Queue                                                 string
 	PreviousPathBPS, SentDelta, DequeuedBytes, DeviceDrops, DataSegments uint64
 	IntervalUS                                                           int64
@@ -55,6 +66,7 @@ type engine struct {
 	udp      udpSampler
 	started  time.Time
 	prepared map[string]transaction.AutoTarget // nil for offline preview
+	live     map[string]transaction.AutoLive   // current-tick RTNL snapshot for AutoWriter fast-path
 	tracks   map[string]*track
 	groups   map[string]*group
 	resourceMonitor
@@ -220,6 +232,7 @@ func (e *engine) step(at time.Time, rows []reading, preview bool) ([]SessionStat
 		v.QueueStats = sample.QueueStats
 		v.TCPAt, v.TUNAt, v.QueueAt = sample.At, sample.TUNAt, sample.QueueAt
 		v.UDPStart, v.UDPEnd, v.UDPState = m.udpStart, m.udpEnd, m.udpState
+		v.PathKey = pathFingerprint(sample.exit)
 		v.Phase = m.control.phase
 		if v.Phase == "" {
 			v.Phase = "learn"
@@ -277,7 +290,7 @@ func (e *engine) step(at time.Time, rows []reading, preview bool) ([]SessionStat
 			v.Reason = m.skip
 		case m.protocol != "tls" && m.protocol != "dtls":
 			v.Reason = "data channel unconfirmed"
-		case m.fair != 0 && d.Path == 0 && !wasActive:
+		case m.fair != 0 && d.Path == 0 && !wasActive && (d.Reason == "" || d.Reason == "sampling" || d.Reason == "no stable reference"):
 			v.Reason = "fair allocation"
 		case !sample.Eligible:
 			v.Reason = "no TLS + BBR path trial"

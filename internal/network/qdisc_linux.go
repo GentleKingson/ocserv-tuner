@@ -21,22 +21,54 @@ func sendQueue(ctx context.Context, msg []byte) error {
 	if wait <= 0 {
 		return context.DeadlineExceeded
 	}
-	timeout := syscall.NsecToTimeval(wait.Nanoseconds())
-	for _, option := range []int{syscall.SO_SNDTIMEO, syscall.SO_RCVTIMEO} {
-		if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, option, &timeout); err != nil {
+	end := time.Now().Add(wait)
+	setTimeouts := func() error {
+		left := time.Until(end)
+		if left <= 0 {
+			return context.DeadlineExceeded
+		}
+		tv := syscall.NsecToTimeval(left.Nanoseconds())
+		for _, option := range []int{syscall.SO_SNDTIMEO, syscall.SO_RCVTIMEO} {
+			if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, option, &tv); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := syscall.Sendto(fd, msg, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
-		return err
+		if err := setTimeouts(); err != nil {
+			return err
+		}
+		err := syscall.Sendto(fd, msg, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK})
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
 	var reply [4096]byte
-	n, _, flags, from, err := syscall.Recvmsg(fd, reply[:], nil, 0)
-	if err != nil {
-		return err
+	var n, flags int
+	var from syscall.Sockaddr
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := setTimeouts(); err != nil {
+			return err
+		}
+		n, _, flags, from, err = syscall.Recvmsg(fd, reply[:], nil, 0)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
 	addr, ok := from.(*syscall.SockaddrNetlink)
 	if !ok || addr.Pid != 0 || flags&syscall.MSG_TRUNC != 0 {

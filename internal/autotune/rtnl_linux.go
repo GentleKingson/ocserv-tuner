@@ -120,14 +120,24 @@ func decodeNetwork(qdiscs, links [][]byte) (map[string]queue, map[string]linkSta
 		if dev == "" {
 			continue // link disappeared between dumps
 		}
+		parent := o.Uint32(row[12:])
+		// Ingress / clsact hooks (TC_H_INGRESS = 0xfffffff1) do not affect the
+		// egress root qdisc tree; ignore them instead of discarding the root.
+		if parent == 0xfffffff1 {
+			continue
+		}
 		q := queue{Dev: dev}
-		// As in decodeQueues, count even non-root and unreadable rows.
-		if _, dup := queues[dev]; !dup && o.Uint32(row[12:]) == 0xffffffff {
+		// As in decodeQueues, count even non-root egress and unreadable rows.
+		if _, dup := queues[dev]; !dup && parent == 0xffffffff {
 			decodeRoot(row, &q)
 		}
 		queues[dev] = q
 	}
 	return queues, stats, nil
+}
+
+func procGone(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, syscall.ESRCH)
 }
 
 func decodeRoot(row []byte, q *queue) {
@@ -154,6 +164,7 @@ func decodeRoot(row []byte, q *queue) {
 		decodeCakeStats(s[4], q)
 		if a[8] == nil { // TCA_STAB can change the accounted packet size.
 			q.Options = cakeBudget(a[2])
+			q.ProfileOK = q.Options != nil && cakeTunnelProfile(a[2])
 		}
 	}
 }
@@ -180,6 +191,55 @@ func cakeBudget(data []byte) map[string]jsontext.Value {
 		"raw": []byte("true"), "ingress": []byte("false"), "overhead": []byte("0"),
 		"bandwidth": strconv.AppendUint(nil, binary.NativeEndian.Uint64(a[2]), 10),
 	}
+}
+
+// cakeTunnelProfile checks all fixed non-rate TUN CAKE options against the
+// whitelist in network.ReadQueueAt so steady-state RTNL verification catches
+// external modifications to diffserv, flowmode, rtt, memlimit, nat, wash,
+// ack-filter, split_gso, or fwmark.
+func cakeTunnelProfile(data []byte) bool {
+	a, err := network.NetlinkAttrs(data)
+	if err != nil || len(a[2]) != 8 || len(a[1]) != 0 {
+		return false
+	}
+	u32Attr := func(kind uint16) (uint32, bool) {
+		v := a[kind]
+		if len(v) != 4 {
+			return 0, false
+		}
+		return binary.NativeEndian.Uint32(v), true
+	}
+	// Exact required options: diffserv=besteffort(3), flowmode=flows(4),
+	// nat=0, wash=0, ack-filter=0, split_gso=1.
+	for _, want := range [][2]uint32{{3, 3}, {5, 4}, {11, 0}, {13, 0}, {16, 0}, {17, 1}} {
+		if v, ok := u32Attr(uint16(want[0])); !ok || v != want[1] {
+			return false
+		}
+	}
+	// Accept 200ms (current) or 100ms (pre-upgrade).
+	rtt, ok := u32Attr(7)
+	if !ok || (rtt != 200000 && rtt != 100000) {
+		return false
+	}
+	// Target is normally omitted in cake_dump; if present, require rtt/20.
+	if a[8] != nil {
+		if target, ok := u32Attr(8); !ok || target != rtt/20 {
+			return false
+		}
+	}
+	// Memory limit: absent/0 (pre-upgrade default) or 8 MiB (current profile).
+	if a[10] != nil {
+		if mem, ok := u32Attr(10); !ok || (mem != 0 && mem != 8<<20) {
+			return false
+		}
+	}
+	// Fwmark: absent or 0.
+	if a[18] != nil {
+		if mark, ok := u32Attr(18); !ok || mark != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func decodeCakeStats(data []byte, q *queue) {
@@ -249,7 +309,7 @@ func routeRequest(key flow) []byte {
 	return msg
 }
 
-func lookupRoute(ctx context.Context, key flow) (string, string) {
+func lookupRoute(ctx context.Context, key flow, indexNames map[int]string) (string, string) {
 	msg := routeRequest(key)
 	if msg == nil {
 		return "", ""
@@ -264,6 +324,9 @@ func lookupRoute(ctx context.Context, key flow) (string, string) {
 	index, gateway := routeReply(rows[0], msg[0])
 	if index <= 0 {
 		return "", ""
+	}
+	if name := indexNames[int(index)]; name != "" {
+		return name, gateway
 	}
 	// net.InterfaceByIndex would dump every link for each flow.
 	link := make([]byte, syscall.SizeofIfInfomsg)

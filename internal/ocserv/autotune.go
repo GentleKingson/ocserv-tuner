@@ -36,11 +36,14 @@ type AutoSession struct {
 // TCPInfo is one immutable TCP_INFO snapshot. Older kernels may end the
 // structure before the advertised window or the cumulative timeout count.
 type TCPInfo struct {
-	BusyUS, RwndUS, SndbufUS uint64
-	Unacked, Cwnd            uint32
-	CAState                  uint8
-	SendWindow               *uint32
-	TotalRTO                 *uint16
+	BusyUS, RwndUS, SndbufUS       uint64
+	Unacked, Cwnd                  uint32
+	CAState                        uint8
+	SendWindow                     *uint32
+	TotalRTO                       *uint16
+	MinRTTUS                       uint32 `json:",omitzero"`
+	DeliveryRateBPS, PacingRateBPS uint64 `json:",omitzero"`
+	BBRBwBPS                       uint64 `json:",omitzero"`
 }
 
 func (s AutoSession) String() string   { return s.Protocol }
@@ -271,6 +274,9 @@ func workerTunnel(proc, dir, group, device string) bool {
 	found := false
 	for _, fd := range fds {
 		info, err := system.Read(filepath.Join(dir, fd.Name()))
+		if procGone(err) {
+			continue
+		}
 		if err != nil {
 			return false
 		}

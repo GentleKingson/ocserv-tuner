@@ -2,6 +2,7 @@ package ocserv
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,10 @@ import (
 
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
+
+func procGone(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, syscall.ESRCH)
+}
 
 type fdSnapshot struct {
 	owner map[string]string
@@ -33,7 +38,7 @@ func socketOwners(ctx context.Context, proc string) (*fdSnapshot, error) {
 		}
 		dir := filepath.Join(proc, p.Name(), "fd")
 		fds, err := os.ReadDir(dir)
-		if os.IsNotExist(err) {
+		if procGone(err) {
 			continue
 		}
 		if err != nil {
@@ -42,7 +47,7 @@ func socketOwners(ctx context.Context, proc string) (*fdSnapshot, error) {
 		for _, fd := range fds {
 			path := filepath.Join(dir, fd.Name())
 			inode, err := os.Readlink(path)
-			if os.IsNotExist(err) {
+			if procGone(err) {
 				continue
 			}
 			if err != nil {

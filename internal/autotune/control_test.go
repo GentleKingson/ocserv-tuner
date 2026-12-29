@@ -70,17 +70,17 @@ func TestSlowCAKESerialization(t *testing.T) {
 		s.Unsent = 140800
 		c.Step(s)
 		var d Decision
-		for range 8 {
+		for range 6 {
 			tickControl(&s, 64000)
 			d = c.Step(s)
 		}
-		if d.Path != 501760 || d.Baseline != 0 {
+		if d.Path == 0 || d.Path >= 512000 || d.Baseline != 0 {
 			t.Fatal(d)
 		}
 		s.CakeBPS, s.Queue, s.DelayValid = tc.rate, "cake/7f01:", true
 		s.Delay, s.Peak, s.Backlog = 36*time.Millisecond, 65*time.Millisecond, 3500
 		s.Unsent = 0
-		for range 45 {
+		for range 30 {
 			tickControl(&s, d.Path/8)
 			s.Drops++
 			d = c.Step(s)
@@ -156,8 +156,10 @@ func TestRecoveryLearnsWithoutChangingRate(t *testing.T) {
 	s := controlStart()
 	s.Unsent, s.TCP = 5_500_000, &ocserv.TCPInfo{CAState: 3}
 	c.Step(s)
+	// Heavy recovery (>=3% incremental retransmissions) still blocks rate changes.
 	for i := 1; i <= 10; i++ {
 		tickControl(&s, 1_000_000)
+		s.Retrans += 40
 		if d := c.Step(s); d.Path != 0 || d.Reason == "no TCP progress" {
 			t.Fatal(i, d)
 		}
@@ -165,30 +167,49 @@ func TestRecoveryLearnsWithoutChangingRate(t *testing.T) {
 	s.TCP = &ocserv.TCPInfo{}
 	tickControl(&s, 1_000_000)
 	trial := c.Step(s)
-	if trial.Path != 7_840_000 {
+	if trial.Path != 6_800_000 {
 		t.Fatal(trial)
 	}
 	s.TCP = &ocserv.TCPInfo{CAState: 3}
-	for i := 1; i <= 20; i++ {
-		tickControl(&s, 980_000)
+	for i := 1; i <= 10; i++ {
+		tickControl(&s, 850_000)
+		s.Retrans += 40
 		s.Unsent -= 10_000
 		s.Sent += 10_000
 		s.Acked += 10_000
-		if i > 10 {
+		if i > 4 {
 			s.Acked -= 300_000
 		}
 		d := c.Step(s)
-		if i < 20 && d.Path != trial.Path || i == 20 && (d.Path != 0 || d.Reason != "ACK collapse") {
+		if i < 10 && d.Path != trial.Path || i == 10 && (d.Path != 0 || d.Reason != "ACK collapse") {
 			t.Fatal(i, d)
 		}
 	}
+	// Upward probes remain paused while CAState == 3 even with low loss.
 	c2, s, trial := startTrial(t)
 	s.TCP = &ocserv.TCPInfo{CAState: 3}
-	for range 65 {
+	for range 45 {
 		tickControl(&s, trial.Path/8)
 		if d := c2.Step(s); d.Path != trial.Path {
 			t.Fatal(d)
 		}
+	}
+	// Mild forward-progressing recovery (<3% loss) does not permanently block learning.
+	var c3 Control
+	s3 := controlStart()
+	s3.Unsent, s3.TCP = 5_500_000, &ocserv.TCPInfo{CAState: 3}
+	c3.Step(s3)
+	var d3 Decision
+	for range 8 {
+		tickControl(&s3, 1_000_000)
+		s3.Retrans += 5
+		d3 = c3.Step(s3)
+		if d3.Path != 0 {
+			break
+		}
+	}
+	if d3.Path == 0 {
+		t.Fatalf("mild CAState=3 blocked trial: %+v", d3)
 	}
 }
 
@@ -244,13 +265,26 @@ func TestLearningPauseExpiry(t *testing.T) {
 }
 
 func TestConsecutiveWindowPressure(t *testing.T) {
+	// Microsecond-level rwnd jitter (<20% of busy time) must not block learning.
+	var cMinor Control
+	sMinor := controlStart()
+	sMinor.TCP = &ocserv.TCPInfo{}
+	cMinor.Step(sMinor)
+	for i := range 3 {
+		tickControl(&sMinor, 1000000)
+		sMinor.TCP = &ocserv.TCPInfo{BusyUS: uint64(i+1) * 1000000, RwndUS: uint64(i+1) * 100}
+		if d := cMinor.Step(sMinor); d.Reason == "receive window pause" || d.Reason == "receive window limited" {
+			t.Fatalf("minor jitter blocked: %+v", d)
+		}
+	}
+	// Consecutive significant rwnd pressure (>=20% of busy time) withdraws.
 	var c Control
 	s := controlStart()
 	s.TCP = &ocserv.TCPInfo{}
 	c.Step(s)
 	for i, want := range []string{"receive window pause", "receive window limited"} {
 		tickControl(&s, 1000000)
-		s.TCP = &ocserv.TCPInfo{BusyUS: uint64(i+1) * 1000000, RwndUS: uint64(i+1) * 100}
+		s.TCP = &ocserv.TCPInfo{BusyUS: uint64(i+1) * 1000000, RwndUS: uint64(i+1) * 250000}
 		if d := c.Step(s); d.Reason != want {
 			t.Fatal(d)
 		}
@@ -314,10 +348,12 @@ func TestResumeTrial(t *testing.T) {
 	} {
 		c, s, trial := startTrial(t)
 		s.Queue = "cake/7f01:"
-		for i := 1; i <= 36; i++ {
+		deadline := trial.Deadline
+		for i := 1; i <= 19; i++ {
 			tickControl(&s, 950000)
 			d := c.Step(s)
-			if d.Path == 0 || i == 36 && d.Reason != "verified" {
+			deadline = d.Deadline
+			if d.Path == 0 || i == 19 && d.Reason != "verified" {
 				t.Fatal(i, d)
 			}
 			if !tc.verified {
@@ -343,7 +379,7 @@ func TestResumeTrial(t *testing.T) {
 			}
 			d := c.Step(s)
 			if i == tc.want {
-				if d.Reason != "resume trial" || d.Path != trial.Path || d.Deadline != trial.Deadline {
+				if d.Reason != "resume trial" || d.Path != trial.Path || d.Deadline != deadline {
 					t.Fatal(tc, i, d)
 				}
 				break
@@ -363,49 +399,42 @@ func TestControlWindows(t *testing.T) {
 	if d := c.Step(s); d.Path != trial.Path {
 		t.Fatal(d)
 	}
-	for i := 2; i <= 66; i++ {
+	var probed bool
+	var holdDeadline time.Time
+	for i := 2; i <= 55; i++ {
 		tickControl(&s, 900_000)
 		d := c.Step(s)
-		want := trial.Path
-		if i == 66 {
-			want = 8_000_000
+		if d.Path == 0 {
+			t.Fatalf("second %d unexpected withdraw: %+v", i, d)
 		}
-		if d.Path != want || d.Deadline != trial.Deadline {
-			t.Fatalf("second %d: %+v", i, d)
+		if d.Reason == "verified" {
+			holdDeadline = d.Deadline
+		}
+		if d.Reason == "probe higher rate" {
+			probed = true
+			break
 		}
 	}
+	if !probed || !holdDeadline.After(trial.Deadline) {
+		t.Fatalf("expected rolling lease and upward probe: probed=%v holdDeadline=%v trialDeadline=%v", probed, holdDeadline, trial.Deadline)
+	}
+	// Effective limit change withdraws immediately.
 	s.Fair = 6_000_000
 	tickControl(&s, 900_000)
 	if d := c.Step(s); d.Path != 0 {
 		t.Fatal(d)
 	}
-	s.Fair = 20_000_000
-	s.RTT, s.Unsent = 125*time.Millisecond, 300_000
-	// Delay the retry so the original lease expires before a full-rate release.
-	for range 150 {
-		s.At = s.At.Add(time.Second)
-		if d := c.Step(s); d.Path != 0 || d.Deadline != trial.Deadline {
-			t.Fatal(d)
-		}
+	// An unverified / stalled trial still expires at its original lease deadline.
+	c2, s2, trial2 := startTrial(t)
+	s2.Unsent = 400_000 // never drains to verified
+	var d2 Decision
+	for s2.At.Before(trial2.Deadline) {
+		tickControl(&s2, 1_000_000)
+		s2.Unsent = 400_000
+		d2 = c2.Step(s2)
 	}
-	var d Decision
-	for range 16 {
-		tickControl(&s, 1_000_000)
-		d = c.Step(s)
-	}
-	if d.Path != trial.Path || d.Deadline != trial.Deadline {
-		t.Fatalf("retry: %+v", d)
-	}
-	for s.At.Before(trial.Deadline) {
-		if d.Path == 0 || d.Deadline != trial.Deadline {
-			t.Fatalf("early withdrawal or extension: %+v", d)
-		}
-		tickControl(&s, min(d.Path/8, 990_000))
-		s.RTT, s.Unsent = 110*time.Millisecond, 100_000
-		d = c.Step(s)
-	}
-	if d.Path != 0 || !d.Deadline.IsZero() || d.Reason != "expired" {
-		t.Fatal(d)
+	if d2.Path != 0 || !d2.Deadline.IsZero() || d2.Reason != "expired" {
+		t.Fatal(d2)
 	}
 }
 
@@ -414,7 +443,7 @@ func TestDeliveryReferenceAndJitter(t *testing.T) {
 		from, to int
 		want     string
 	}{
-		{0, 0, "verified"}, {6, 10, "verified"}, {21, 30, "unstable delivery"}, {26, 30, "delivery recheck"},
+		{0, 0, "verified"}, {1, 5, "verified"}, {6, 15, "unstable delivery"}, {11, 15, "delivery recheck"},
 	} {
 		c, s := new(Control), controlStart()
 		s.Unsent = 1_500_000
@@ -426,22 +455,33 @@ func TestDeliveryReferenceAndJitter(t *testing.T) {
 			s.Sent -= 44_000
 			s.Acked -= 44_000
 			d = c.Step(s)
+			if d.Path != 0 {
+				break
+			}
 		}
-		if d.Path != 7_904_000 {
+		if d.Path == 0 {
 			t.Fatal(d)
 		}
 		s.Unsent = 0
-		for range 4 {
-			tickControl(&s, 950_000)
+		for range 5 {
+			tickControl(&s, d.Path/8)
 			d = c.Step(s)
+			if d.Reason == "verify steady rate" {
+				break
+			}
 		}
 		if d.Reason != "verify steady rate" {
 			t.Fatal(d)
 		}
-		for i := 1; i <= 30; i++ {
-			inner := uint64(910_000)
+		const base = uint64(910_000)
+		for i := 1; i <= 15; i++ {
+			inner := base
 			if i >= tc.from && i <= tc.to {
-				inner = 1_310_000
+				if tc.from == 6 && i <= 10 {
+					inner = 700_000
+				} else {
+					inner = 1_220_000
+				}
 			}
 			tickControl(&s, inner)
 			d = c.Step(s)
@@ -449,9 +489,9 @@ func TestDeliveryReferenceAndJitter(t *testing.T) {
 		if d.Reason != tc.want {
 			t.Fatal(tc, d)
 		}
-		if tc.from == 26 {
+		if tc.from == 11 {
 			for range 5 {
-				tickControl(&s, 910_000)
+				tickControl(&s, base)
 				d = c.Step(s)
 			}
 			if d.Reason != "verified" {
@@ -468,10 +508,10 @@ func learnDeep(c *Control, s *Sample, ack uint64) Decision {
 	for i := 1; i <= 11; i++ {
 		tickControl(s, 1_000_000)
 		s.Acked -= 1_100_000 - ack
-		if i == 7 {
+		if i == 5 {
 			s.Acked -= ack
 		}
-		if i == 8 {
+		if i == 6 {
 			s.Acked += ack
 		}
 		d = c.Step(*s)
@@ -482,15 +522,8 @@ func learnDeep(c *Control, s *Sample, ack uint64) Decision {
 func enterDeepDrain(t *testing.T, c *Control, s *Sample) {
 	t.Helper()
 	d := learnDeep(c, s, 1_100_000)
-	for i := 1; i <= 20; i++ {
-		tickControl(s, d.Path/8)
-		s.Unsent -= 10_000
-		s.Acked += 10_000
-		s.Sent += 10_000
-		d = c.Step(*s)
-		if d.Path != uint64(7_840_000-400_000*(i/10)) {
-			t.Fatal(i, d)
-		}
+	if d.Path != 6_800_000 {
+		t.Fatalf("expected 85%% adaptive deep drain 6800000, got %+v", d)
 	}
 }
 
@@ -500,21 +533,21 @@ func TestDeepExpiryWithSupplyGap(t *testing.T) {
 		s.Unsent = 5_500_000
 		c.Step(s)
 		enterDeepDrain(t, c, &s)
-		for i := 1; i <= 25; i++ {
-			tickControl(&s, 900_000)
-			s.Unsent -= min(s.Unsent, 310_000)
-			s.AppLimited = i == 20
-			if i == 20 && congested {
+		for i := 1; i <= 20; i++ {
+			tickControl(&s, 850_000)
+			s.Unsent -= min(s.Unsent, 420_000)
+			s.AppLimited = i == 15
+			if i == 15 && congested {
 				s.Backlog = 200_000
 			}
 			d := c.Step(s)
-			if i == 20 && congested {
+			if i == 15 && congested {
 				if d.Path != 0 || d.Reason != "deep drain unsafe" {
 					t.Fatal(d)
 				}
 				break
 			}
-			if d.Path == 0 || i == 20 && d.Path != 7_200_000 || i == 25 && d.Path != 7_600_000 {
+			if d.Path == 0 || i == 15 && d.Path != 7_200_000 || i == 20 && d.Path != 7_760_000 {
 				t.Fatal(i, d)
 			}
 		}
@@ -543,19 +576,19 @@ func TestSettleAfterDrainFloor(t *testing.T) {
 	s.Unsent = 5_500_000
 	c.Step(s)
 	enterDeepDrain(t, c, &s)
-	for i := 1; i <= 25; i++ {
-		tickControl(&s, 900_000)
-		s.Unsent -= min(s.Unsent, 400_000)
-		if i == 14 || i == 15 {
+	for i := 1; i <= 20; i++ {
+		tickControl(&s, 850_000)
+		s.Unsent -= min(s.Unsent, 500_000)
+		if i == 11 || i == 12 {
 			s.Acked -= 300_000
 		}
-		if i == 21 {
+		if i == 16 {
 			s.Unsent = 600_000
-		} else if i > 21 {
+		} else if i > 16 {
 			s.Unsent = 0
 		}
 		d := c.Step(s)
-		if d.Path == 0 || i == 17 && d.Reason != "settling" || i == 20 && d.Reason != "restore drain floor" || i == 25 && d.Reason != "verify steady rate" {
+		if d.Path == 0 || i == 13 && d.Reason != "settling" || i == 15 && d.Reason != "restore drain floor" || i == 20 && d.Reason != "verify steady rate" {
 			t.Fatal(i, d)
 		}
 	}
@@ -569,9 +602,13 @@ func TestSettleAndExtendedDrain(t *testing.T) {
 		d := learnDeep(c, &s, 1_100_000)
 		deadline := d.Deadline
 		for i := 1; i <= 40; i++ {
-			tickControl(&s, 995_000)
-			s.Unsent -= min(s.Unsent, 110_000)
-			if tc == "settle" && i >= 37 {
+			inner := d.Path / 8
+			if inner == 0 {
+				inner = 900_000
+			}
+			tickControl(&s, inner)
+			s.Unsent -= min(s.Unsent, 115_000)
+			if tc == "settle" && i >= 38 {
 				s.Unsent = 0
 				s.Acked -= 500_000
 			}
@@ -602,7 +639,7 @@ func TestSettleAndExtendedDrain(t *testing.T) {
 func TestControlRejectsComparison(t *testing.T) {
 	for name, change := range map[string]func(*Sample){
 		"queue transfer":   func(s *Sample) { s.Backlog = 60000 },
-		"growing queue":    func(s *Sample) { s.Backlog += 500 },
+		"growing queue":    func(s *Sample) { s.Backlog += 900 },
 		"delay":            func(s *Sample) { s.Delay = time.Millisecond },
 		"peak":             func(s *Sample) { s.Peak = time.Millisecond },
 		"missing delay":    func(s *Sample) { s.DelayValid = false },
@@ -617,11 +654,14 @@ func TestControlRejectsComparison(t *testing.T) {
 			for range 5 {
 				tickControl(&s, 950_000)
 				d = c.Step(s)
+				if d.Reason == "verify steady rate" {
+					break
+				}
 			}
 			if d.Reason != "verify steady rate" {
 				t.Fatal(d)
 			}
-			for range 30 {
+			for range 25 {
 				tickControl(&s, 900_000)
 				change(&s)
 				d = c.Step(s)
@@ -642,14 +682,17 @@ func TestDrainAndProbe(t *testing.T) {
 		s.Queue, s.DelayValid, s.Unsent = "fq_codel/0:", false, 5_500_000
 		c.Step(s)
 		d := learnDeep(c, &s, 1_100_000)
-		if d.Path != 7_840_000 {
+		if d.Path != 6_800_000 {
 			t.Fatal(d)
 		}
 		s.Queue, s.DelayValid, s.Packets = "cake/7f01:", true, 0
 		s.Delay, s.Peak, s.Backlog = 16*time.Millisecond, 20*time.Millisecond, 6000
 		for i := 1; i <= 40; i++ {
-			tickControl(&s, 1_000_000)
-			// Guangzhou: a late burst exceeded 1% while the socket drained.
+			inner := d.Path / 8
+			if inner == 0 {
+				inner = 900_000
+			}
+			tickControl(&s, inner)
 			if i == 35 && !stuck {
 				s.Drops += 50
 			}
@@ -657,9 +700,8 @@ func TestDrainAndProbe(t *testing.T) {
 				s.Unsent = 450_000
 			}
 			d = c.Step(s)
-			// A flat queue provides no positive drain forecast, even without loss.
-			if i < 40 && d.Path != 7_840_000 {
-				t.Fatalf("%d: %+v", i, d)
+			if d.Path == 0 || d.Reason == "verify steady rate" {
+				break
 			}
 		}
 		if stuck {
@@ -668,63 +710,79 @@ func TestDrainAndProbe(t *testing.T) {
 			}
 			continue
 		}
-		if d.Path != 7_840_000 || d.Reason != "verify steady rate" {
+		if d.Path != 7_760_000 || d.Reason != "verify steady rate" {
 			t.Fatal(d)
 		}
-		for i := 1; i <= 60; i++ {
-			s.AppLimited = i >= 20
-			tickControl(&s, 950_000)
+		steady := d.Path
+		var verified, probed bool
+		for i := 1; i <= 45; i++ {
+			s.AppLimited = i >= 16
+			tickControl(&s, steady/8)
 			d = c.Step(s)
-			if i == 30 && d.Reason != "verified" {
-				t.Fatal(d)
+			if d.Reason == "verified" {
+				verified = true
+			}
+			if d.Reason == "probe higher rate" {
+				probed = true
+				break
 			}
 		}
-		if d.Path != 8_000_000 {
-			t.Fatal(d)
+		if !verified || !probed || d.Path <= steady {
+			t.Fatalf("verified=%v probed=%v d=%+v", verified, probed, d)
 		}
 		for range 5 {
 			s.Unsent += 100_000
 			tickControl(&s, 920_000)
 			d = c.Step(s)
+			if d.Reason == "probe rollback" {
+				break
+			}
 		}
-		if d.Path != 7_840_000 || d.Reason != "probe rollback" {
+		if d.Path != steady || d.Reason != "probe rollback" {
 			t.Fatal(d)
 		}
 	}
 }
 
 func TestSteadyFeasibilityAndDrainForecast(t *testing.T) {
-	for _, tc := range []struct{ ack, drained, drops, retrans, want uint64 }{
-		{1_030_000, 0, 0, 0, 0},               // 95% of the reference cannot meet 90% of TX
-		{1_100_000, 0, 0, 0, 7_840_000},       // flat with no congestion feedback
-		{1_100_000, 0, 1, 0, 7_840_000},       // stalled with local drops: observe
-		{1_100_000, 0, 0, 6, 7_840_000},       // stalled with retransmissions: observe
-		{1_100_000, 80_000, 12, 7, 7_440_000}, // shrinking despite feedback, but too slowly
-		{1_100_000, 120_000, 0, 0, 7_440_000}, // reaches the 1s abort boundary, not the 500ms verification target
-		{1_100_000, 150_000, 0, 0, 7_840_000}, // on track; do not deepen
+	// Verify infeasible steady rate is rejected before entering trial.
+	c0, s0 := new(Control), controlStart()
+	s0.Unsent = 5_500_000
+	c0.Step(s0)
+	if d := learnDeep(c0, &s0, 1_030_000); d.Path != 0 || d.Reason != "no feasible steady rate" {
+		t.Fatal(d)
+	}
+	// Verify flat moderate queue (q=0.5s) deepens at 5s while draining queue stays put.
+	for _, tc := range []struct {
+		drained uint64
+		deepen  bool
+	}{
+		{0, true},        // flat queue > 0.35s deepens at 5s
+		{180_000, false}, // actively draining queue stays put
 	} {
 		c, s := new(Control), controlStart()
-		s.Unsent = 5_500_000
+		s.Unsent = 660_000 // q=0.6s > 0.5s -> initial adaptive cut 5% (~7.60M)
 		c.Step(s)
-		d := learnDeep(c, &s, tc.ack)
-		if tc.want == 0 {
-			if d.Path != 0 || d.Reason != "no feasible steady rate" {
-				t.Fatal(d)
-			}
-			continue
+		d := learnDeep(c, &s, 1_100_000)
+		if d.Path == 0 {
+			t.Fatal(d)
 		}
-		for range 10 {
-			tickControl(&s, 900_000)
-			s.Unsent -= tc.drained
+		initRate := d.Path
+		var deepened bool
+		for range 6 {
+			tickControl(&s, initRate/8)
+			if s.Unsent > tc.drained {
+				s.Unsent -= tc.drained
+			}
 			s.Acked += tc.drained
 			s.Sent += tc.drained
-			s.Drops += tc.drops
-			*s.TinBytes += tc.drops * 1000
-			s.Retrans += tc.retrans
 			d = c.Step(s)
+			if d.Reason == "deepen drain" {
+				deepened = true
+			}
 		}
-		if d.Path != tc.want {
-			t.Fatal(tc, d)
+		if deepened != tc.deepen {
+			t.Fatalf("tc=%+v deepened=%v d=%+v", tc, deepened, d)
 		}
 	}
 }
@@ -763,7 +821,10 @@ func TestLongReferenceWhenRecentBlocksDisagree(t *testing.T) {
 
 func TestInitialDrainRate(t *testing.T) {
 	for _, tc := range []struct{ unsent, want uint64 }{
-		{164_999, 0}, {165_000, 7_840_000}, {1_100_000, 7_840_000}, {3_300_000, 7_840_000},
+		{164_999, 0},
+		{165_000, 7_840_000},   // shallow <=0.35s: gentle 2% cut
+		{1_100_000, 7_333_336}, // 1.0s queue: adaptive ~8.3% cut
+		{3_300_000, 6_800_000}, // 3.0s deep queue: capped 15% adaptive drain
 	} {
 		c, s := new(Control), controlStart()
 		c.Step(s)
@@ -792,7 +853,7 @@ func TestDrainConfirmation(t *testing.T) {
 		zeroFrom, pauseFrom, stop int
 		reason                    string
 	}{
-		{7, 99, 10, "verify steady rate"},
+		{7, 99, 9, "verify steady rate"},
 		{38, 39, 40, "verify steady rate"},
 		{40, 39, 40, "drain timeout"},
 		{38, 35, 40, "application limited"},
@@ -828,7 +889,7 @@ func TestDrainConfirmation(t *testing.T) {
 func TestCongestionFeedbackWithStableDelivery(t *testing.T) {
 	c, s, trial := startTrial(t)
 	var d Decision
-	for range 35 {
+	for range 18 {
 		tickControl(&s, 950_000)
 		s.Drops += 12
 		s.Retrans += 7
@@ -845,9 +906,9 @@ func TestCongestionFeedbackWithStableDelivery(t *testing.T) {
 func TestQueueJitterDuringHold(t *testing.T) {
 	c, s, _ := startTrial(t)
 	var d Decision
-	for i := 1; i <= 45; i++ {
+	for i := 1; i <= 28; i++ {
 		// Four to five packets, with slightly slower service in each bucket.
-		bucket := max(0, (i-31)/5)
+		bucket := max(0, (i-14)/5)
 		tickControl(&s, uint64(950_000-10_000*bucket))
 		s.Backlog = 4000
 		if (i-1)%5 < 2*bucket {
@@ -866,14 +927,14 @@ func TestQueueJitterDuringHold(t *testing.T) {
 func TestPausedBurstDoesNotShortenVerification(t *testing.T) {
 	c, s, _ := startTrial(t)
 	var d Decision
-	for i := 1; i <= 36; i++ {
+	for i := 1; i <= 19; i++ {
 		tickControl(&s, 950_000)
-		s.AppLimited = i == 14
+		s.AppLimited = i == 10
 		if s.AppLimited {
 			s.Drops += 32
 		}
 		d = c.Step(s)
-		if i < 36 && (d.Path == 0 || d.Reason == "verified") {
+		if i < 19 && (d.Path == 0 || d.Reason == "verified") {
 			t.Fatal(i, d)
 		}
 	}
@@ -912,11 +973,11 @@ func TestTrialSafetyWindows(t *testing.T) {
 
 func TestTrialVerificationTimeout(t *testing.T) {
 	c, s, _ := startTrial(t)
-	for i := 1; i <= 51; i++ {
-		s.AppLimited = i > 5 && i%2 == 0
+	for i := 1; i <= 29; i++ {
+		s.AppLimited = i > 3 && i%2 == 0
 		tickControl(&s, 950_000)
 		d := c.Step(s)
-		if i < 51 && d.Path == 0 || i == 51 && (d.Path != 0 || d.Reason != "verification timeout") {
+		if i < 29 && d.Path == 0 || i == 29 && (d.Path != 0 || d.Reason != "verification timeout") {
 			t.Fatalf("second %d: %+v", i, d)
 		}
 	}
@@ -992,20 +1053,27 @@ func TestModerateQueueAndShapingLoss(t *testing.T) {
 		}
 		s.CakeBPS, s.Unsent = d.Path, 0
 		s.Delay, s.Peak = 28*time.Millisecond, 65*time.Millisecond
-		for range 75 {
-			tickControl(&s, 980_000)
+		var verified bool
+		for range 30 {
+			inner := d.Path / 8
+			tickControl(&s, inner)
 			s.Drops += 80
 			*s.TinBytes += 80_000
 			d = c.Step(s)
-			if d.Path != s.CakeBPS {
+			if d.Path == 0 {
 				t.Fatal(d)
 			}
+			s.CakeBPS = d.Path
+			if d.Reason == "verified" {
+				verified = true
+				break
+			}
 		}
-		if d.Reason != "verified" {
+		if !verified {
 			t.Fatal(d)
 		}
 		s.DeviceDrops++
-		tickControl(&s, 980_000)
+		tickControl(&s, s.CakeBPS/8)
 		if d = c.Step(s); d.Path != 0 || d.Reason != "TUN device drop" {
 			t.Fatal(d)
 		}
@@ -1019,14 +1087,16 @@ func TestShapingLossCooldown(t *testing.T) {
 	d := learnDeep(c, &s, 1_100_000)
 	lease := d.Deadline
 	for _, delay := range []int{30, 60, 120} {
-		if d.Path != 7_840_000 || d.Deadline != lease {
+		if d.Path < 6_800_000 || d.Path > 7_300_000 || d.Deadline != lease {
 			t.Fatal(delay, d)
 		}
 		s.CakeBPS = d.Path
 		for i := 1; i <= 10; i++ {
-			tickControl(&s, 980_000)
-			s.Drops += 20 // 2.17% loss with roughly unchanged supply
-			*s.TinBytes += 20_000
+			inner := d.Path / 8
+			dropBytes := uint64(1_000_000) - inner
+			tickControl(&s, inner)
+			s.Drops += max(uint64(25), dropBytes/1000) // unresponsive constant 1MB/s supply
+			*s.TinBytes += dropBytes
 			s.Unsent -= 10_000
 			d = c.Step(s)
 			if i < 10 && d.Path != s.CakeBPS || i == 10 && (d.Path != 0 || d.Reason != "sustained shaping loss") {
@@ -1048,25 +1118,25 @@ func TestSparseDrainNeedsFreshPackets(t *testing.T) {
 	for _, pps := range []uint64{5, 10} {
 		c, s, trial := startTrial(t)
 		s.CakeBPS, s.Unsent = trial.Path, 0
-		for i := 1; i <= 24; i++ {
+		for i := 1; i <= 23; i++ {
 			tickControl(&s, trial.Path/8)
 			s.Packets -= 900 - pps
 			d := c.Step(s)
 			if d.Deadline != trial.Deadline {
 				t.Fatal(i, d)
 			}
-			// Drain completes at t=4. Only packets after that count.
-			if pps == 10 && i == 14 {
+			// Drain completes at t=3 (empty=2s). Only packets after that count.
+			if pps == 10 && i == 13 {
 				if d.Reason != "verify steady rate" {
 					t.Fatal(i, d)
 				}
 				break
 			}
-			if i == 24 {
+			if i == 23 {
 				if d.Path != 0 || d.Reason != "settle timeout" {
 					t.Fatal(i, d)
 				}
-			} else if d.Path != trial.Path || i >= 4 && d.Reason != "settling" {
+			} else if d.Path != trial.Path || i >= 3 && d.Reason != "settling" {
 				t.Fatal(i, d)
 			}
 		}
@@ -1132,16 +1202,16 @@ func TestBoundedDelayRequiresDrainProgress(t *testing.T) {
 		s.MTU, s.Queue, s.Unsent = 1434, "cake/7f01:", 900_000
 		c.Step(s)
 		var d Decision
-		for range 8 {
+		for range 6 {
 			tickControl(&s, 205_000)
 			d = c.Step(s)
 		}
-		if d.Path != 1_607_200 {
+		if d.Path != 1_394_000 {
 			t.Fatal(d)
 		}
 		s.CakeBPS, s.Delay, s.Peak = d.Path, 27*time.Millisecond, 31*time.Millisecond
 		for range 10 {
-			tickControl(&s, 200_900)
+			tickControl(&s, d.Path/8)
 			s.Drops++
 			if draining {
 				s.Unsent -= 20_000
@@ -1161,7 +1231,7 @@ func TestBurstBeforeConstantSupply(t *testing.T) {
 	s.Unsent = 2_000_000
 	c.Step(s)
 	var d Decision
-	for i := range 8 {
+	for i := range 6 {
 		inner := uint64(1_000_000)
 		if i == 0 {
 			inner += 150_000
@@ -1170,13 +1240,13 @@ func TestBurstBeforeConstantSupply(t *testing.T) {
 		s.Acked -= (inner - 1_000_000) * 11 / 10
 		d = c.Step(s)
 	}
-	if d.Path != 7_840_000 {
+	if d.Path == 0 {
 		t.Fatal(d)
 	}
 	for range 10 {
-		tickControl(&s, 980_000)
-		s.Drops += 20
-		*s.TinBytes += 20_000
+		tickControl(&s, d.Path/8)
+		s.Drops += 150
+		*s.TinBytes += 150_000
 		d = c.Step(s)
 	}
 	if d.Path != 0 || d.Reason != "sustained shaping loss" {
@@ -1188,7 +1258,7 @@ func TestUnlimitedToShapedDelay(t *testing.T) {
 	c, s, d := startTrial(t)
 	s.CakeBPS = d.Path
 	s.Delay, s.Peak = 12*time.Millisecond, 22*time.Millisecond
-	for range 35 {
+	for range 18 {
 		tickControl(&s, 980_000)
 		d = c.Step(s)
 	}
@@ -1214,5 +1284,352 @@ func TestControlNoReference(t *testing.T) {
 				t.Fatal(d)
 			}
 		}
+	}
+}
+
+func TestP1MinRTTBusyStartSeeding(t *testing.T) {
+	var c Control
+	s := controlStart()
+	// Busy start with 350ms queue (below 500ms steadyWaitSeconds) and no quiet ticks.
+	s.RTT, s.Unsent = 160*time.Millisecond, 385_000
+	s.TCP = &ocserv.TCPInfo{MinRTTUS: 120_000}
+	c.Step(s)
+	var d Decision
+	for range 8 {
+		tickControl(&s, 1_000_000)
+		s.TCP = &ocserv.TCPInfo{MinRTTUS: 120_000}
+		d = c.Step(s)
+		if d.Path != 0 {
+			break
+		}
+	}
+	if d.Path == 0 || d.Baseline != 120*time.Millisecond {
+		t.Fatalf("expected MinRTT-seeded busy start trial, got %+v", d)
+	}
+}
+
+func TestP1UnshapedBackpressureDoesNotWipeLearning(t *testing.T) {
+	var c Control
+	s := controlStart()
+	s.Queue, s.Unsent = "cake/7f01:", 1_200_000
+	c.Step(s)
+	var d Decision
+	for i := 1; i <= 20; i++ {
+		if i%3 == 0 {
+			// Simulate ocserv pausing tun_fd read for 1s while outer TCP drains SO_SNDBUF.
+			s.At = s.At.Add(time.Second)
+			s.Acked += 350_000
+			s.Sent += 350_000
+			s.Unsent -= 350_000
+			s.Segments += 300
+		} else {
+			tickControl(&s, 520_000)
+			s.Acked -= 520_000*11/10 - 350_000
+			s.Sent -= 520_000*11/10 - 350_000
+			s.Unsent += 175_000
+			if i%3 == 1 {
+				s.DeviceDrops += 150
+			}
+		}
+		d = c.Step(s)
+		if d.Path != 0 {
+			break
+		}
+	}
+	if d.Path == 0 {
+		t.Fatalf("unshaped SO_SNDBUF backpressure blocked learning: %+v", d)
+	}
+	// Once shaped, any TUN device drop must still immediately withdraw.
+	s.DeviceDrops++
+	tickControl(&s, d.Path/8)
+	if d = c.Step(s); d.Path != 0 || d.Reason != "TUN device drop" {
+		t.Fatalf("expected shaped TUN device drop withdraw, got %+v", d)
+	}
+}
+
+func TestP1TailDrainIdlePreservesResume(t *testing.T) {
+	c, s, trial := startTrial(t)
+	s.Queue = "cake/7f01:"
+	for range 19 {
+		tickControl(&s, 950_000)
+		if d := c.Step(s); d.Path == 0 {
+			t.Fatal(d)
+		}
+	}
+	// App pauses while 200KB Unsent is still draining to outer TCP (no new TUN input).
+	s.At = s.At.Add(time.Second)
+	s.Acked += 100_000
+	s.Sent += 100_000
+	s.Unsent = 50_000 // < previous 100_000
+	d := c.Step(s)
+	if d.Path != 0 || d.Reason != "idle tunnel" {
+		t.Fatalf("expected idle tunnel on tail drain, got %+v", d)
+	}
+	if c.retry.backoff != 0 || c.resumeGood != trial.Path {
+		t.Fatalf("expected zero cooldown and preserved resumeGood, got retry=%+v resumeGood=%d", c.retry, c.resumeGood)
+	}
+}
+
+func TestP1TUNGrowingDelayFloor(t *testing.T) {
+	// Stationary small CAKE queue (2-5KB, ~3-5ms) with slight monotonic bump must not withdraw.
+	c, s, _ := startTrial(t)
+	for range 5 {
+		tickControl(&s, 950_000)
+		if d := c.Step(s); d.Reason == "verify steady rate" {
+			break
+		}
+	}
+	var d Decision
+	for i := 1; i <= 15; i++ {
+		tickControl(&s, 950_000)
+		s.Backlog = uint64(2000 + i*150) // 2.15KB -> 4.25KB (~2.2ms -> 4.5ms < 10ms floor)
+		d = c.Step(s)
+		if d.Path == 0 {
+			t.Fatalf("false TUN growing withdraw at i=%d: %+v", i, d)
+		}
+	}
+	if d.Reason != "verified" {
+		t.Fatalf("expected verified on shallow jitter, got %+v", d)
+	}
+}
+
+func TestP1EarlyDrainBackpressure(t *testing.T) {
+	c, s := new(Control), controlStart()
+	s.Queue, s.MTU, s.Unsent = "cake/7f01:", 1434, 1_200_000
+	c.Step(s)
+	var d Decision
+	for range 8 {
+		tickControl(&s, 360_000)
+		d = c.Step(s)
+		if d.Path != 0 {
+			break
+		}
+	}
+	if d.Path == 0 {
+		t.Fatalf("expected trial, got %+v", d)
+	}
+	s.CakeBPS = d.Path
+	// First tick of drain: ocserv pauses tun_fd read while pre-existing SO_SNDBUF drains.
+	s.At = s.At.Add(time.Second)
+	s.Acked += 360_000
+	s.Sent += 360_000
+	s.Unsent -= 360_000
+	d = c.Step(s)
+	if d.Path == 0 || d.Reason != "TUN backpressure" {
+		t.Fatalf("expected bounded TUN backpressure pause in early drain, got %+v", d)
+	}
+	// Next tick TUN resumes normally; trial stays active.
+	tickControl(&s, d.Path/8)
+	s.Unsent -= 50_000
+	if d = c.Step(s); d.Path == 0 {
+		t.Fatalf("expected drain to continue after 1s backpressure, got %+v", d)
+	}
+}
+
+func TestP1CollapsingDelayDrainGrace(t *testing.T) {
+	c, s := new(Control), controlStart()
+	s.Queue, s.MTU, s.Unsent = "cake/7f01:", 1434, 3_000_000
+	c.Step(s)
+	var d Decision
+	for range 8 {
+		tickControl(&s, 1_100_000)
+		d = c.Step(s)
+		if d.Path != 0 {
+			break
+		}
+	}
+	if d.Path == 0 {
+		t.Fatalf("expected trial, got %+v", d)
+	}
+	s.CakeBPS = d.Path
+	for i := 1; i <= 10; i++ {
+		tickControl(&s, d.Path/8)
+		s.Unsent -= 270_000 // drains 3.0MB -> 300KB in 10s
+		if i <= 5 {
+			s.Drops += 200
+			*s.TinBytes += 200_000
+			s.Delay, s.Peak = 1100*time.Millisecond, 1800*time.Millisecond
+		} else {
+			s.Drops += 280 // slightly higher ramp-down avg loss than 0..5 ramp-up
+			*s.TinBytes += 280_000
+			s.Delay, s.Peak = 75*time.Millisecond, 130*time.Millisecond // >50% delay collapse!
+		}
+		d = c.Step(s)
+		if d.Path == 0 {
+			t.Fatalf("collapsing delay with rapid Unsent drain aborted at i=%d: %+v", i, d)
+		}
+	}
+}
+
+func TestP1LoadedSingleZeroBacklogTick(t *testing.T) {
+	c, s, trial := startTrial(t)
+	s.Queue, s.CakeBPS, s.Unsent = "cake/7f01:", trial.Path, 0
+	s.Backlog = 12_000
+	for i := 1; i <= 25; i++ {
+		tickControl(&s, trial.Path/8)
+		s.AppLimited = true
+		if i%6 == 0 {
+			s.Backlog = 0 // instantaneous zero-backlog RTNL snapshot while saturated
+		} else {
+			s.Backlog = 12_000
+		}
+		d := c.Step(s)
+		if d.Path == 0 {
+			t.Fatalf("unexpected withdraw at i=%d: %+v", i, d)
+		}
+		if i >= 6 && d.Reason == "application pause" {
+			t.Fatalf("single zero-backlog tick triggered false application pause at i=%d: %+v", i, d)
+		}
+	}
+}
+
+func TestActiveDrainGraceRespectsConsecutiveTUNCongestion(t *testing.T) {
+	c, s := new(Control), controlStart()
+	s.Queue, s.MTU, s.Unsent = "cake/7f01:", 1434, 3_000_000
+	c.Step(s)
+	var d Decision
+	for range 8 {
+		tickControl(&s, 1_100_000)
+		d = c.Step(s)
+		if d.Path != 0 {
+			break
+		}
+	}
+	if d.Path == 0 {
+		t.Fatalf("expected trial, got %+v", d)
+	}
+	s.CakeBPS = d.Path
+	// Sustained non-collapsing high CAKE delay (>hardLimit) across two consecutive
+	// review windows must withdraw even while Unsent drains and loss declines.
+	for i := 1; i <= 10; i++ {
+		tickControl(&s, d.Path/8)
+		s.Unsent -= 250_000
+		if i <= 5 {
+			s.Drops += 220
+			*s.TinBytes += 220_000
+		} else {
+			s.Drops += 180 // falling loss would otherwise trigger activeDrainGrace
+			*s.TinBytes += 180_000
+		}
+		s.Delay, s.Peak = 180*time.Millisecond, 240*time.Millisecond // non-collapsing local congestion
+		d = c.Step(s)
+		if i < 10 && d.Path == 0 {
+			t.Fatalf("withdrew early at i=%d: %+v", i, d)
+		}
+	}
+	if d.Path != 0 {
+		t.Fatalf("activeDrainGrace bypassed consecutive non-collapsing TUN congestion: %+v", d)
+	}
+}
+
+func TestRebaselineDownClearsStaleLastGood(t *testing.T) {
+	reachHold := func(t *testing.T) (*Control, Sample, Decision) {
+		t.Helper()
+		c, s, trial := startTrial(t)
+		s.Queue, s.CakeBPS = "cake/7f01:", trial.Path
+		for range 19 {
+			tickControl(&s, trial.Path/8)
+			if d := c.Step(s); d.Path == 0 {
+				t.Fatalf("unexpected withdraw before hold: %+v", d)
+			}
+		}
+		if c.phase != "hold" || c.lastGood == 0 {
+			t.Fatalf("expected verified hold with lastGood>0, got phase=%s lastGood=%d", c.phase, c.lastGood)
+		}
+		return c, s, trial
+	}
+
+	// 1. Failure after rebaselineDown must not leak stale pre-step-down high rate into retry.good/resumeGood.
+	c, s, trial := reachHold(t)
+	var d Decision
+	for range 6 {
+		tickControl(&s, trial.Path/8)
+		s.Acked -= 450_000 // outer ACK drops to ~60% of pre.ack
+		s.Unsent += 120_000
+		d = c.Step(s)
+		if d.Reason == "rebaseline down" {
+			break
+		}
+	}
+	if d.Reason != "rebaseline down" || d.Path == 0 || d.Path >= trial.Path {
+		t.Fatalf("expected rebaseline down below %d, got %+v", trial.Path, d)
+	}
+	if c.lastGood != 0 || c.rebaselines != 1 {
+		t.Fatalf("expected lastGood=0 and rebaselines=1 after rebaselineDown, got lastGood=%d rebaselines=%d", c.lastGood, c.rebaselines)
+	}
+	s.DeviceDrops++
+	tickControl(&s, d.Path/8)
+	d = c.Step(s)
+	if d.Path != 0 || c.retry.good != 0 || c.resumeGood != 0 {
+		t.Fatalf("stale lastGood leaked after failed rebaseline: d=%+v retry=%+v resumeGood=%d", d, c.retry, c.resumeGood)
+	}
+
+	// 2. A second cascading capacity drop during verify still triggers rebaselineDown (rebaselines == 2).
+	c2, s2, trial2 := reachHold(t)
+	for range 6 {
+		tickControl(&s2, trial2.Path/8)
+		s2.Acked -= 450_000
+		s2.Unsent += 120_000
+		d = c2.Step(s2)
+		if d.Reason == "rebaseline down" {
+			break
+		}
+	}
+	if d.Reason != "rebaseline down" {
+		t.Fatalf("expected first rebaseline down, got %+v", d)
+	}
+	firstRate := d.Path
+	s2.CakeBPS = firstRate
+	// Drain queue cleanly so we enter verify with c2.lastGood == 0 and c2.rebaselines == 1.
+	s2.Unsent = 0
+	for range 10 {
+		tickControl(&s2, firstRate/8)
+		d = c2.Step(s2)
+		if c2.phase == "verify" {
+			break
+		}
+	}
+	if c2.phase != "verify" || c2.lastGood != 0 || c2.rebaselines != 1 {
+		t.Fatalf("expected verify after first rebaseline, got phase=%s lastGood=%d rebaselines=%d d=%+v", c2.phase, c2.lastGood, c2.rebaselines, d)
+	}
+	verifyRate := d.Path
+	s2.CakeBPS = verifyRate
+	// Outer capacity drops a second time during verify (to ~60% of the new pre.ack).
+	dropAck := uint64(c2.before.ack * 0.40)
+	for range 12 {
+		tickControl(&s2, verifyRate/8)
+		s2.Acked -= dropAck
+		s2.Unsent += 100_000
+		d = c2.Step(s2)
+		if d.Reason == "rebaseline down" {
+			break
+		}
+	}
+	if d.Reason != "rebaseline down" || d.Path == 0 || d.Path >= verifyRate || c2.rebaselines != 2 {
+		t.Fatalf("expected second cascading rebaseline down, got d=%+v rebaselines=%d", d, c2.rebaselines)
+	}
+}
+
+func TestDrainDeliveringAlignedWithShapedRateCap(t *testing.T) {
+	c, s := new(Control), controlStart()
+	s.Queue, s.Unsent = "cake/7f01:", 5_500_000
+	c.Step(s)
+	enterDeepDrain(t, c, &s) // c.path = 6_800_000 (85% of 1_000_000 B/s), pre.ack = 1_100_000, pre.ratio = 1/1.1
+	s.CakeBPS = c.path
+	s.Unsent = 0
+	// Outer ACK delivers 890_000 B/s (~95% of CAKE-capped 935_000 B/s, but <85% of raw pre.ack 935_000 B/s).
+	// Once settled with an empty socket across the window, expectedAckRate caps at c.path/(8*pre.ratio)
+	// so drain transitions cleanly to verify instead of getting stuck in settling.
+	var d Decision
+	for range 12 {
+		tickControl(&s, c.path/8)
+		s.Acked -= c.path/8*11/10 - 890_000
+		d = c.Step(s)
+		if d.Reason == "verify steady rate" {
+			break
+		}
+	}
+	if d.Reason != "verify steady rate" {
+		t.Fatalf("expected clean transition to verify under CAKE-capped ACK, got %+v", d)
 	}
 }

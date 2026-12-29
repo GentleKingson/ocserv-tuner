@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -129,7 +131,7 @@ func Rebuild(q QueueImage) ([][]string, error) {
 		args = append(args, k, strconv.FormatUint(n, 10)+unit)
 	}
 	if q.Tunnel && q.Kind == "cake" {
-		args = append(args, "besteffort", "flows", "rtt", "100ms")
+		args = append(args, "besteffort", "flows", "rtt", "200ms", "memlimit", "8388608")
 	}
 	if q.Tunnel && q.Kind == "fq" && q.Options["maxrate"] == 0 {
 		// fq retains the previous limit when maxrate is omitted.
@@ -146,9 +148,20 @@ func ReadQueueAt(ctx context.Context, run system.Command, dev, root string) (Que
 	return ReadQueueForUndoAt(ctx, run, dev, root, 0, 0)
 }
 
+// ReadImplicitTunnelForPrepareAt reads an unused TUN root for connect-time CAKE
+// preparation, accepting either implicit fq_codel 0: or implicit fq 0: when it
+// matches /proc/sys/net/core/default_qdisc.
+func ReadImplicitTunnelForPrepareAt(ctx context.Context, run system.Command, dev, root string) (QueueImage, error) {
+	return readQueueForUndoAt(ctx, run, dev, root, 0, 0, true)
+}
+
 // ReadQueueForUndoAt also recognizes an implicit root at a journaled quantum
 // after another MTU negotiation. Keep the actual link MTU in the result.
 func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root string, original, undoMTU uint64) (QueueImage, error) {
+	return readQueueForUndoAt(ctx, run, dev, root, original, undoMTU, false)
+}
+
+func readQueueForUndoAt(ctx context.Context, run system.Command, dev, root string, original, undoMTU uint64, allowImplicitFQ bool) (QueueImage, error) {
 	var q QueueImage
 	if dev == "" || dev == "." || dev == ".." || strings.Contains(dev, "/") {
 		return q, fmt.Errorf("invalid device")
@@ -199,14 +212,22 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 		if e != nil {
 			return q, e
 		}
-		// Older iproute2 lacks JSON output for class dumps.
-		if probe.kind == "class" && len(data) == 0 {
-			plain, err := run(ctx, "tc", args[1:]...)
-			if err != nil {
-				return q, err
+		// Older iproute2 (<= 6.6, including Ubuntu 24.04 / Debian 12) lacks JSON
+		// output for class dumps: it emits nothing when empty or plain-text
+		// "class ..." lines directly even when -j is passed.
+		if probe.kind == "class" {
+			trimmed := bytes.TrimSpace(data)
+			if len(trimmed) == 0 {
+				plain, err := run(ctx, "tc", args[1:]...)
+				if err != nil {
+					return q, err
+				}
+				legacyClasses = strings.TrimSpace(string(plain))
+				data = []byte("[]")
+			} else if bytes.HasPrefix(trimmed, []byte("class ")) {
+				legacyClasses = string(trimmed)
+				data = []byte("[]")
 			}
-			legacyClasses = strings.TrimSpace(string(plain))
-			data = []byte("[]")
 		}
 		*probe.out = data
 	}
@@ -250,11 +271,23 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 		}
 		q.Classes = []byte("[]")
 		// Only recognize the fixed trial profile, never a custom CAKE tree.
-		for k, want := range map[string]string{"diffserv": `"besteffort"`, "flowmode": `"flows"`, "nat": "false", "wash": "false", "ingress": "false", "ack-filter": `"disabled"`, "split_gso": "true", "rtt": "100000", "raw": "true", "overhead": "0"} {
+		// Accept both 200ms (current) and 100ms (pre-upgrade) so active
+		// tunnels survive binary upgrades without failing recovery.
+		for k, want := range map[string]string{"diffserv": `"besteffort"`, "flowmode": `"flows"`, "nat": "false", "wash": "false", "ingress": "false", "ack-filter": `"disabled"`, "split_gso": "true", "raw": "true", "overhead": "0"} {
 			if string(rows[0].Options[k]) != want {
 				return q, fmt.Errorf("unsupported CAKE option %s", k)
 			}
 			delete(rows[0].Options, k)
+		}
+		if rtt := string(rows[0].Options["rtt"]); rtt != "200000" && rtt != "100000" {
+			return q, fmt.Errorf("unsupported CAKE option rtt")
+		}
+		delete(rows[0].Options, "rtt")
+		if mem, ok := rows[0].Options["memlimit"]; ok {
+			if string(mem) != "8388608" {
+				return q, fmt.Errorf("unsupported CAKE option memlimit")
+			}
+			delete(rows[0].Options, "memlimit")
 		}
 		if string(rows[0].Options["fwmark"]) == `"0"` {
 			delete(rows[0].Options, "fwmark")
@@ -300,26 +333,79 @@ func ReadQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 		}
 		q.Options[k] = n
 	}
+	if allowImplicitFQ && q.Tunnel && q.Handle == "0:" && q.Kind == "fq" {
+		if e := checkImplicitFQ(q, root); e != nil {
+			return q, e
+		}
+		return q, nil
+	}
 	check := q
 	if quantum := q.Options["quantum"]; q.Tunnel && q.Handle == "0:" && q.Kind == "fq_codel" && quantum != 0 && (quantum == original || quantum == undoMTU) {
 		check.MTU = quantum
 	}
 	_, e = Rebuild(check)
 	if e == nil && q.Tunnel && q.Handle == "0:" {
-		e = checkDefaultCodel(root)
+		if allowImplicitFQ {
+			e = checkDefaultQdiscOptional(root, "fq_codel")
+		} else {
+			e = checkDefaultQdisc(root, "fq_codel")
+		}
 	}
 	return q, e
 }
 
-func checkDefaultCodel(root string) error {
+func checkImplicitFQ(q QueueImage, root string) error {
+	if q.Index <= 0 || q.Device == "" || q.Identity == "" || strings.HasPrefix(q.Device, "ifb") || strings.ContainsAny(q.Device, "/ \t\n") || q.External || q.Children {
+		return fmt.Errorf("unsupported queue ownership or hierarchy")
+	}
+	for _, raw := range []json.RawMessage{q.Classes, q.Filters, q.Ingress} {
+		var items []json.RawMessage
+		if len(raw) == 0 || json.Unmarshal(raw, &items) != nil || items == nil || len(items) > 0 {
+			return fmt.Errorf("queue has dependent objects")
+		}
+	}
+	if q.Options["maxrate"] != 0 {
+		return fmt.Errorf("unsupported implicit fq maxrate")
+	}
+	for k := range q.Options {
+		if !slices.Contains([]string{"limit", "flow_limit", "quantum", "initial_quantum"}, k) {
+			return fmt.Errorf("unsupported option %s", k)
+		}
+	}
+	return checkDefaultQdiscOptional(root, "fq")
+}
+
+// Non-init Linux network namespaces hide /proc/sys/net/core/default_qdisc.
+// Connect-time CAKE preparation never deletes the root back to the default
+// qdisc, so an absent sysctl file in a private netns is safe when the live
+// implicit root has already been verified.
+func checkDefaultQdiscOptional(root, want string) error {
+	kind, err := system.Read(filepath.Join(root, "proc/sys/net/core/default_qdisc"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("cannot verify default_qdisc: %w", err)
+	}
+	if kind != want {
+		return fmt.Errorf("cannot restore %s with default_qdisc %q", want, kind)
+	}
+	return nil
+}
+
+func checkDefaultQdisc(root, want string) error {
 	kind, err := system.Read(filepath.Join(root, "proc/sys/net/core/default_qdisc"))
 	if err != nil {
 		return fmt.Errorf("cannot verify default_qdisc: %w", err)
 	}
-	if kind != "fq_codel" {
-		return fmt.Errorf("cannot restore fq_codel with default_qdisc %q", kind)
+	if kind != want {
+		return fmt.Errorf("cannot restore %s with default_qdisc %q", want, kind)
 	}
 	return nil
+}
+
+func checkDefaultCodel(root string) error {
+	return checkDefaultQdisc(root, "fq_codel")
 }
 
 func SetQueue(ctx context.Context, run system.Command, q QueueImage) error {
@@ -332,12 +418,12 @@ func (send NetlinkSend) PrepareCAKEAt(ctx context.Context, run system.Command, q
 	if _, err := Rebuild(q); err != nil || !q.Tunnel || q.Value() != "cake unlimited" {
 		return fmt.Errorf("invalid CAKE template")
 	}
-	before, err := ReadQueueAt(ctx, run, q.Device, root)
+	before, err := ReadImplicitTunnelForPrepareAt(ctx, run, q.Device, root)
 	if err != nil {
 		return err
 	}
-	if !before.SameDevice(q) || before.Kind != "fq_codel" || before.Handle != "0:" {
-		return fmt.Errorf("expected implicit fq_codel")
+	if !before.SameDevice(q) || before.Handle != "0:" || (before.Kind != "fq_codel" && before.Kind != "fq") {
+		return fmt.Errorf("expected implicit fq_codel or fq")
 	}
 	raw, err := run(ctx, "tc", "-j", "-s", "qdisc", "show", "dev", q.Device)
 	if err != nil {

@@ -8,9 +8,31 @@ import (
 	"time"
 )
 
+var errDumpInterrupted = errors.New("inconsistent netlink response")
+
 // NetlinkQuery uses a private socket per snapshot. Never return a partial dump:
 // absent rows could otherwise look like disappeared or uniquely owned objects.
 func NetlinkQuery(ctx context.Context, protocol int, kind, replyKind uint16, dump bool, payload []byte) ([][]byte, error) {
+	end := time.Now().Add(time.Second)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
+		end = deadline
+	}
+	attempts := 1
+	if dump {
+		attempts = 3
+	}
+	var lastErr error
+	for range attempts {
+		rows, err := netlinkQueryOnce(ctx, end, protocol, kind, replyKind, dump, payload)
+		if !errors.Is(err, errDumpInterrupted) {
+			return rows, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func netlinkQueryOnce(ctx context.Context, end time.Time, protocol int, kind, replyKind uint16, dump bool, payload []byte) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -19,10 +41,6 @@ func NetlinkQuery(ctx context.Context, protocol int, kind, replyKind uint16, dum
 		return nil, err
 	}
 	defer syscall.Close(fd)
-	end := time.Now().Add(time.Second)
-	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
-		end = deadline
-	}
 	flags := uint16(syscall.NLM_F_REQUEST)
 	if dump {
 		flags |= syscall.NLM_F_DUMP
@@ -34,8 +52,15 @@ func NetlinkQuery(ctx context.Context, protocol int, kind, replyKind uint16, dum
 	order.PutUint16(msg[6:], flags)
 	order.PutUint32(msg[8:], 1)
 	copy(msg[syscall.NLMSG_HDRLEN:], payload)
-	if err := syscall.Sendto(fd, msg, syscall.MSG_DONTWAIT, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
-		return nil, err
+	for {
+		err := syscall.Sendto(fd, msg, syscall.MSG_DONTWAIT, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK})
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		break
 	}
 	var rows [][]byte
 	var buf [65536]byte
@@ -77,8 +102,11 @@ func readReplies(data []byte, replyKind uint16, dump bool, rows *[][]byte) (bool
 	const dumpInterrupted = 0x10
 	order := binary.NativeEndian
 	for len(data) != 0 {
-		if len(data) < syscall.NLMSG_HDRLEN || order.Uint32(data[8:]) != 1 || order.Uint16(data[6:])&dumpInterrupted != 0 {
+		if len(data) < syscall.NLMSG_HDRLEN || order.Uint32(data[8:]) != 1 {
 			return false, errors.New("inconsistent netlink response")
+		}
+		if order.Uint16(data[6:])&dumpInterrupted != 0 {
+			return false, errDumpInterrupted
 		}
 		n := int(order.Uint32(data))
 		aligned := (n + 3) &^ 3
