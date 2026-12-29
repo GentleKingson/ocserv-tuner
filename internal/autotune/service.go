@@ -138,7 +138,7 @@ func run(ctx context.Context, service, socket string, prepareOnly bool) (err err
 	defer stop()
 	var e engine
 	defer e.udp.stop()
-	message := "READY=1\nWATCHDOG=1"
+	ready := false
 	const maxCollectFailures = 3
 	collectFailures := 0
 	for {
@@ -159,10 +159,11 @@ func run(ctx context.Context, service, socket string, prepareOnly bool) (err err
 			if collectFailures >= maxCollectFailures {
 				return err
 			}
-			if _, werr := conn.Write([]byte(message)); werr != nil {
-				return werr
+			if ready {
+				if _, werr := conn.Write([]byte("WATCHDOG=1")); werr != nil {
+					return werr
+				}
 			}
-			message = "WATCHDOG=1"
 		} else {
 			collectFailures = 0
 			at := time.Now()
@@ -177,10 +178,14 @@ func run(ctx context.Context, service, socket string, prepareOnly bool) (err err
 			if err = publish(Status{At: at, Service: service, Sessions: views, Resources: e.resources, CollectUS: at.Sub(e.started).Microseconds(), AppliedAt: time.Now()}); err != nil {
 				return err
 			}
-			if _, err = conn.Write([]byte(message)); err != nil {
+			msg := "WATCHDOG=1"
+			if !ready {
+				msg = "READY=1\nWATCHDOG=1"
+				ready = true
+			}
+			if _, err = conn.Write([]byte(msg)); err != nil {
 				return err
 			}
-			message = "WATCHDOG=1"
 		}
 		// Serialize admission with journal updates. Never process a queued
 		// request after the connecting script has already returned.

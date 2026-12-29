@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func prepareSetup(t *testing.T) (*autoFixture, AutoTarget) {
@@ -283,6 +284,8 @@ func TestAutoPreparedDefaultFQ(t *testing.T) {
 func TestAutoSyncWithLiveFastPath(t *testing.T) {
 	f, free := prepareSetup(t)
 	ctx := t.Context()
+	now := time.Unix(1_700_000_000, 0)
+	f.w.now = func() time.Time { return now }
 	if err := f.w.Prepare(ctx, free, "tun0"); err != nil {
 		t.Fatal(err)
 	}
@@ -299,18 +302,36 @@ func TestAutoSyncWithLiveFastPath(t *testing.T) {
 	if calls == 0 || f.rates[3] != 800000 {
 		t.Fatalf("expected full verify+readback on initial rate set: calls=%d rates=%v", calls, f.rates)
 	}
-	// Steady-state tick with matching RTNL AutoLive: zero tc/ip forks!
+	// Steady-state ticks within 60s with matching RTNL AutoLive: zero tc/ip forks!
 	calls = 0
 	live := map[string]AutoLive{
 		"tun0": {Index: 3, Kind: "cake", Handle: "7f01:", Rate: 800000, Valid: true},
 	}
 	for range 5 {
+		now = now.Add(10 * time.Second)
 		if err := f.w.SyncWithLive(ctx, f.targets, live); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if calls != 0 {
-		t.Fatalf("expected 0 tc/ip subprocess calls on steady-state fast-path, got %d", calls)
+		t.Fatalf("expected 0 tc/ip subprocess calls within 50s fast-path window, got %d", calls)
+	}
+	// Reaching verifyRefreshInterval (60s) forces a periodic full Verify refresh.
+	now = now.Add(10 * time.Second)
+	if err := f.w.SyncWithLive(ctx, f.targets, live); err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 {
+		t.Fatal("expected periodic full Verify refresh at 60s")
+	}
+	// Next tick immediately after refresh returns to zero-fork fast-path.
+	calls = 0
+	now = now.Add(5 * time.Second)
+	if err := f.w.SyncWithLive(ctx, f.targets, live); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("expected fast-path immediately after periodic refresh, got %d calls", calls)
 	}
 	// Rate change must still invoke full Verify + Trial readback.
 	changed := map[string]AutoTarget{"tun0": f.targets["tun0"]}
@@ -323,7 +344,7 @@ func TestAutoSyncWithLiveFastPath(t *testing.T) {
 	if calls == 0 || f.rates[3] != 640000 {
 		t.Fatalf("expected full verify on rate change: calls=%d rates=%v", calls, f.rates)
 	}
-	// External drift reflected in RTNL live snapshot must fall back to Verify and fail with ErrDrift.
+	// External drift reflected in RTNL live snapshot must fall back to Verify immediately and fail with ErrDrift.
 	calls = 0
 	f.rates[3] = 1200000
 	driftedLive := map[string]AutoLive{
@@ -331,5 +352,35 @@ func TestAutoSyncWithLiveFastPath(t *testing.T) {
 	}
 	if err := f.w.SyncWithLive(ctx, changed, driftedLive); !errors.Is(err, ErrDrift) || calls == 0 {
 		t.Fatalf("expected ErrDrift via Verify fallback, got err=%v calls=%d", err, calls)
+	}
+	// External tc filter added while RTNL qdisc snapshot still matches: caught on next 60s refresh.
+	f2, free2 := prepareSetup(t)
+	now2 := time.Unix(1_700_000_000, 0)
+	f2.w.now = func() time.Time { return now2 }
+	if err := f2.w.Prepare(ctx, free2, "tun0"); err != nil {
+		t.Fatal(err)
+	}
+	baseRun2 := f2.w.a.Run
+	calls2 := 0
+	externalFilter := false
+	f2.w.a.Run = func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+		calls2++
+		if externalFilter && cmd == "tc" && len(args) >= 2 && args[1] == "filter" {
+			return []byte(`[{"protocol":"ip","pref":49152,"kind":"u32"}]`), nil
+		}
+		return baseRun2(ctx, cmd, args...)
+	}
+	if err := f2.w.SyncWithLive(ctx, f2.targets, nil); err != nil {
+		t.Fatal(err)
+	}
+	calls2 = 0
+	externalFilter = true
+	now2 = now2.Add(verifyRefreshInterval)
+	live800 := map[string]AutoLive{
+		"tun0": {Index: 3, Kind: "cake", Handle: "7f01:", Rate: 800000, Valid: true},
+	}
+	err := f2.w.SyncWithLive(ctx, f2.targets, live800)
+	if err == nil || !strings.Contains(err.Error(), "queue has dependent objects") || calls2 == 0 {
+		t.Fatalf("expected periodic Verify to catch external tc filter, got err=%v calls=%d", err, calls2)
 	}
 }

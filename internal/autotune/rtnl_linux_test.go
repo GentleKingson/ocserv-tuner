@@ -92,6 +92,84 @@ func TestRTNLCakeBudget(t *testing.T) {
 	}
 }
 
+func TestRTNLCakeTunnelProfile(t *testing.T) {
+	fullOpts := func(overrides map[uint16][]byte) []byte {
+		base := map[uint16][]byte{
+			2:  u64(375000),  // BASE_RATE64
+			3:  u32(3),       // DIFFSERV_MODE = besteffort
+			4:  u32(0),       // ATM = none
+			5:  u32(4),       // FLOW_MODE = flows
+			6:  u32(0),       // OVERHEAD = 0
+			7:  u32(200000),  // RTT = 200ms
+			9:  u32(0),       // AUTORATE = 0
+			10: u32(8 << 20), // MEMORY = 8MiB
+			11: u32(0),       // NAT = 0
+			12: u32(0),       // RAW = 0
+			13: u32(0),       // WASH = 0
+			14: u32(0),       // MPU = 0
+			15: u32(0),       // INGRESS = 0
+			16: u32(0),       // ACK_FILTER = disabled
+			17: u32(1),       // SPLIT_GSO = true
+			18: u32(0),       // FWMARK = 0
+		}
+		for k, v := range overrides {
+			if v == nil {
+				delete(base, k)
+			} else {
+				base[k] = v
+			}
+		}
+		var out []byte
+		for k := uint16(1); k <= 20; k++ {
+			if v, ok := base[k]; ok {
+				out = append(out, nla(k, v)...)
+			}
+		}
+		return out
+	}
+	if !cakeTunnelProfile(fullOpts(nil)) {
+		t.Fatal("rejected valid 200ms/8MiB TUN CAKE profile")
+	}
+	if !cakeTunnelProfile(fullOpts(map[uint16][]byte{7: u32(100000), 10: nil, 18: nil})) {
+		t.Fatal("rejected valid pre-upgrade 100ms TUN CAKE profile")
+	}
+	if !cakeTunnelProfile(fullOpts(map[uint16][]byte{8: u32(10000)})) {
+		t.Fatal("rejected valid matching target=10ms")
+	}
+	for name, mod := range map[string]map[uint16][]byte{
+		"diffserv4":        {3: u32(1)},
+		"missing diffserv": {3: nil},
+		"flowmode triple":  {5: u32(7)},
+		"rtt 300ms":        {7: u32(300000)},
+		"mismatched tgt":   {8: u32(5000)},
+		"memlimit 16MiB":   {10: u32(16 << 20)},
+		"nat enabled":      {11: u32(1)},
+		"wash enabled":     {13: u32(1)},
+		"ack-filter":       {16: u32(1)},
+		"split_gso off":    {17: u32(0)},
+		"fwmark nonzero":   {18: u32(1)},
+	} {
+		if cakeTunnelProfile(fullOpts(mod)) {
+			t.Fatalf("accepted tampered profile %s", name)
+		}
+	}
+	link := bytes.Join([][]byte{u32(0), u32(7), u64(0), nla(3, []byte("tun7\x00")), nla(4, u32(1380)),
+		nla(23, make([]byte, 24), u64(1000), make([]byte, 24), u64(0), make([]byte, 136))}, nil)
+	tin := nla(1, nla(3, u64(100)), nla(6, u32(0)), nla(8, u32(0)), nla(18, u32(10)), nla(19, u32(5)))
+	app := nla(4, nla(3, u32(8<<20)), nla(4, u32(0)), nla(10, tin))
+	stats := nla(7|0x8000, app, nla(1, u64(100), u32(1)), nla(3, u32(0), u32(0), u32(0), u32(0), u32(0)))
+	validRoot := bytes.Join([][]byte{u32(0), u32(7), u32(0x7f010000), u32(0xffffffff), u32(0), nla(1, []byte("cake\x00")), nla(2, fullOpts(nil)), stats}, nil)
+	qs, _, err := decodeNetwork([][]byte{validRoot}, [][]byte{link})
+	if err != nil || !qs["tun7"].ProfileOK || qs["tun7"].capacity() != 375000 {
+		t.Fatalf("expected ProfileOK=true for valid TUN CAKE root: %+v %v", qs["tun7"], err)
+	}
+	badRoot := bytes.Join([][]byte{u32(0), u32(7), u32(0x7f010000), u32(0xffffffff), u32(0), nla(1, []byte("cake\x00")), nla(2, fullOpts(map[uint16][]byte{3: u32(1)})), stats}, nil)
+	qs, _, err = decodeNetwork([][]byte{badRoot}, [][]byte{link})
+	if err != nil || qs["tun7"].ProfileOK || qs["tun7"].Options == nil {
+		t.Fatalf("expected ProfileOK=false on diffserv4 drift: %+v %v", qs["tun7"], err)
+	}
+}
+
 func TestRTNLRoute(t *testing.T) {
 	for _, key := range []flow{
 		{"tcp", netip.MustParseAddrPort("192.0.2.1:443"), netip.MustParseAddrPort("192.0.2.2:54321")},

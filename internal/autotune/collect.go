@@ -124,6 +124,7 @@ func countersFor(raw string, wantIPs map[string]struct{}) map[flow]uint64 {
 type queue struct {
 	Dev, Kind, Handle              string
 	Root                           bool
+	ProfileOK                      bool `json:"-"`
 	Bytes, Packets, Drops, Backlog *uint64
 	Overlimits                     *uint64
 	MemoryPeak                     *uint64 `json:"memory_used"` // sch_cake exports buffer_max_used
@@ -321,7 +322,7 @@ func (e *engine) collect(ctx context.Context, service, socket string) ([]reading
 		if link.index != s.Index || link.mtu == 0 || link.mtu > 65535 {
 			r.sample.QueueValid = false
 		}
-		if r.sample.QueueValid && q.Root && q.Kind == "cake" && q.Handle == "7f01:" && q.Options != nil {
+		if r.sample.QueueValid && q.Root && q.Kind == "cake" && q.Handle == "7f01:" && q.ProfileOK {
 			live[s.Device] = transaction.AutoLive{
 				Index:  link.index,
 				Kind:   q.Kind,

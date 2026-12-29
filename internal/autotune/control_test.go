@@ -1482,3 +1482,154 @@ func TestP1LoadedSingleZeroBacklogTick(t *testing.T) {
 		}
 	}
 }
+
+func TestActiveDrainGraceRespectsConsecutiveTUNCongestion(t *testing.T) {
+	c, s := new(Control), controlStart()
+	s.Queue, s.MTU, s.Unsent = "cake/7f01:", 1434, 3_000_000
+	c.Step(s)
+	var d Decision
+	for range 8 {
+		tickControl(&s, 1_100_000)
+		d = c.Step(s)
+		if d.Path != 0 {
+			break
+		}
+	}
+	if d.Path == 0 {
+		t.Fatalf("expected trial, got %+v", d)
+	}
+	s.CakeBPS = d.Path
+	// Sustained non-collapsing high CAKE delay (>hardLimit) across two consecutive
+	// review windows must withdraw even while Unsent drains and loss declines.
+	for i := 1; i <= 10; i++ {
+		tickControl(&s, d.Path/8)
+		s.Unsent -= 250_000
+		if i <= 5 {
+			s.Drops += 220
+			*s.TinBytes += 220_000
+		} else {
+			s.Drops += 180 // falling loss would otherwise trigger activeDrainGrace
+			*s.TinBytes += 180_000
+		}
+		s.Delay, s.Peak = 180*time.Millisecond, 240*time.Millisecond // non-collapsing local congestion
+		d = c.Step(s)
+		if i < 10 && d.Path == 0 {
+			t.Fatalf("withdrew early at i=%d: %+v", i, d)
+		}
+	}
+	if d.Path != 0 {
+		t.Fatalf("activeDrainGrace bypassed consecutive non-collapsing TUN congestion: %+v", d)
+	}
+}
+
+func TestRebaselineDownClearsStaleLastGood(t *testing.T) {
+	reachHold := func(t *testing.T) (*Control, Sample, Decision) {
+		t.Helper()
+		c, s, trial := startTrial(t)
+		s.Queue, s.CakeBPS = "cake/7f01:", trial.Path
+		for range 19 {
+			tickControl(&s, trial.Path/8)
+			if d := c.Step(s); d.Path == 0 {
+				t.Fatalf("unexpected withdraw before hold: %+v", d)
+			}
+		}
+		if c.phase != "hold" || c.lastGood == 0 {
+			t.Fatalf("expected verified hold with lastGood>0, got phase=%s lastGood=%d", c.phase, c.lastGood)
+		}
+		return c, s, trial
+	}
+
+	// 1. Failure after rebaselineDown must not leak stale pre-step-down high rate into retry.good/resumeGood.
+	c, s, trial := reachHold(t)
+	var d Decision
+	for range 6 {
+		tickControl(&s, trial.Path/8)
+		s.Acked -= 450_000 // outer ACK drops to ~60% of pre.ack
+		s.Unsent += 120_000
+		d = c.Step(s)
+		if d.Reason == "rebaseline down" {
+			break
+		}
+	}
+	if d.Reason != "rebaseline down" || d.Path == 0 || d.Path >= trial.Path {
+		t.Fatalf("expected rebaseline down below %d, got %+v", trial.Path, d)
+	}
+	if c.lastGood != 0 || c.rebaselines != 1 {
+		t.Fatalf("expected lastGood=0 and rebaselines=1 after rebaselineDown, got lastGood=%d rebaselines=%d", c.lastGood, c.rebaselines)
+	}
+	s.DeviceDrops++
+	tickControl(&s, d.Path/8)
+	d = c.Step(s)
+	if d.Path != 0 || c.retry.good != 0 || c.resumeGood != 0 {
+		t.Fatalf("stale lastGood leaked after failed rebaseline: d=%+v retry=%+v resumeGood=%d", d, c.retry, c.resumeGood)
+	}
+
+	// 2. A second cascading capacity drop during verify still triggers rebaselineDown (rebaselines == 2).
+	c2, s2, trial2 := reachHold(t)
+	for range 6 {
+		tickControl(&s2, trial2.Path/8)
+		s2.Acked -= 450_000
+		s2.Unsent += 120_000
+		d = c2.Step(s2)
+		if d.Reason == "rebaseline down" {
+			break
+		}
+	}
+	if d.Reason != "rebaseline down" {
+		t.Fatalf("expected first rebaseline down, got %+v", d)
+	}
+	firstRate := d.Path
+	s2.CakeBPS = firstRate
+	// Drain queue cleanly so we enter verify with c2.lastGood == 0 and c2.rebaselines == 1.
+	s2.Unsent = 0
+	for range 10 {
+		tickControl(&s2, firstRate/8)
+		d = c2.Step(s2)
+		if c2.phase == "verify" {
+			break
+		}
+	}
+	if c2.phase != "verify" || c2.lastGood != 0 || c2.rebaselines != 1 {
+		t.Fatalf("expected verify after first rebaseline, got phase=%s lastGood=%d rebaselines=%d d=%+v", c2.phase, c2.lastGood, c2.rebaselines, d)
+	}
+	verifyRate := d.Path
+	s2.CakeBPS = verifyRate
+	// Outer capacity drops a second time during verify (to ~60% of the new pre.ack).
+	dropAck := uint64(c2.before.ack * 0.40)
+	for range 12 {
+		tickControl(&s2, verifyRate/8)
+		s2.Acked -= dropAck
+		s2.Unsent += 100_000
+		d = c2.Step(s2)
+		if d.Reason == "rebaseline down" {
+			break
+		}
+	}
+	if d.Reason != "rebaseline down" || d.Path == 0 || d.Path >= verifyRate || c2.rebaselines != 2 {
+		t.Fatalf("expected second cascading rebaseline down, got d=%+v rebaselines=%d", d, c2.rebaselines)
+	}
+}
+
+func TestDrainDeliveringAlignedWithShapedRateCap(t *testing.T) {
+	c, s := new(Control), controlStart()
+	s.Queue, s.Unsent = "cake/7f01:", 5_500_000
+	c.Step(s)
+	enterDeepDrain(t, c, &s) // c.path = 6_800_000 (85% of 1_000_000 B/s), pre.ack = 1_100_000, pre.ratio = 1/1.1
+	s.CakeBPS = c.path
+	s.Unsent = 0
+	// Outer ACK delivers 890_000 B/s (~95% of CAKE-capped 935_000 B/s, but <85% of raw pre.ack 935_000 B/s).
+	// Once settled with an empty socket across the window, expectedAckRate caps at c.path/(8*pre.ratio)
+	// so drain transitions cleanly to verify instead of getting stuck in settling.
+	var d Decision
+	for range 12 {
+		tickControl(&s, c.path/8)
+		s.Acked -= c.path/8*11/10 - 890_000
+		d = c.Step(s)
+		if d.Reason == "verify steady rate" {
+			break
+		}
+	}
+	if d.Reason != "verify steady rate" {
+		t.Fatalf("expected clean transition to verify under CAKE-capped ACK, got %+v", d)
+	}
+}

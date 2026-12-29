@@ -172,15 +172,13 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 		pressure := (drops > 0 || marked || growth > packet) && (wait > waitLimit || warn)
 		local := wait > hardLimit || s.Delay.Seconds() > hardLimit || pressure || !aligned(c.guard, s)
 		// Keep the ACK window open through a gap, unless local safety needs action.
-		// Once Unsent empties, outer ACK cannot exceed what CAKE feeds through c.path.
-		expectedAck := pre.ack
-		if c.path > 0 && pre.ratio > 0 && s.Unsent <= 4096 {
-			expectedAck = min(pre.ack, float64(c.path)/(8*pre.ratio))
-		}
+		// Once Unsent empties, outer ACK over [c.guard, s] cannot exceed buffered
+		// bytes at c.guard plus what CAKE feeds through c.path.
+		expectedAck := expectedAckRate(pre, c.path, c.guard, s, dt.Seconds())
 		lowACK := gap == "" && ack < .85*expectedAck
 		// Smooth step-down re-baselining once steady state is verified when outer
 		// capacity drops moderately (40%-88%) while TUN stays healthy and queue builds.
-		if c.lastGood != 0 && (c.phase == "hold" || c.phase == "verify") && lowACK && !local && gap == "" && c.rebaselines < 2 &&
+		if (c.lastGood != 0 || c.rebaselines > 0) && (c.phase == "hold" || c.phase == "verify") && lowACK && !local && gap == "" && c.rebaselines < 2 &&
 			ack >= .40*pre.ack && s.Unsent > 4096 && s.Unsent > c.guard.Unsent &&
 			float64(s.Unsent)/ack >= .20 {
 			return c.rebaselineDown(s, ack)
@@ -198,6 +196,7 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 			// 2-3 inner RTTs to finish backing off after shaping starts. Grant
 			// bounded grace while Unsent is actively draining and either loss
 			// falls, CAKE delay is below target, or CAKE delay is collapsing.
+			// Never bypass consecutive non-collapsing TUN congestion.
 			unsentDraining := s.Unsent < c.guard.Unsent &&
 				(s.Unsent == 0 ||
 					float64(s.Unsent)/max(ack, 1) <= .85*c.initialWait ||
@@ -205,6 +204,7 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 			delayCollapsing := s.Delay > 0 && c.guard.Delay > 0 && s.Delay <= c.guard.Delay/2
 			activeDrainGrace := c.phase == "drain" && c.lossGrace < 3 && s.At.Sub(c.started) < 30*time.Second &&
 				!lowACK && aligned(c.guard, s) && packets >= minReviewPackets &&
+				(!local || !c.localBad || delayCollapsing) &&
 				unsentDraining &&
 				(loss < c.lastLoss || s.Delay.Seconds() <= delayLimit || delayCollapsing)
 			if activeDrainGrace {
@@ -335,7 +335,8 @@ func (c *Control) manage(s Sample, valid time.Duration, gap string, recovering, 
 		}
 		empty := !c.zeroSince.IsZero() && s.At.Sub(c.zeroSince) >= 2*time.Second
 		low := !c.lowSince.IsZero() && s.At.Sub(c.lowSince) >= 3*time.Second
-		delivering := float64(s.Acked-a.Acked) >= .85*pre.ack*dt && float64(s.TX-a.TX)*8 >= .9*float64(c.path)*s.tunSpan(a).Seconds()
+		expectedAck := expectedAckRate(pre, c.path, a, s, dt)
+		delivering := float64(s.Acked-a.Acked) >= .85*expectedAck*dt && float64(s.TX-a.TX)*8 >= .9*float64(c.path)*s.tunSpan(a).Seconds()
 		if remaining <= 0 && !c.extended && c.phase == "drain" && q > steadyWaitSeconds && s.Unsent > 0 && localOK && !unsafe && span >= 10*time.Second {
 			w := summarize(c.recent)
 			slope, now := c.drainSlope(s)
@@ -595,6 +596,7 @@ func (c *Control) rebaselineDown(s Sample, ack float64) string {
 		return c.withdraw("policy took over")
 	}
 	c.phase, c.path, c.window = "drain", next, nil
+	c.lastGood = 0
 	c.started, c.guard = s.At, s
 	c.review = s.At.Add(5 * time.Second)
 	c.verifyBy = time.Time{}
@@ -688,4 +690,14 @@ func (c *Control) reject(w comparison, delayLimit, waitLimit, hardLimit float64)
 		return "TUN growing"
 	}
 	return ""
+}
+
+// expectedAckRate bounds the expected outer ACK rate over [start, s] by what
+// was already buffered in the outer socket at start plus what CAKE can feed
+// through path when the outer socket has drained empty at s.
+func expectedAckRate(pre comparison, path uint64, start, s Sample, dt float64) float64 {
+	if path > 0 && pre.ratio > 0 && s.Unsent <= 4096 && dt > 0 {
+		return min(pre.ack, float64(start.Unsent)/dt+float64(path)/(8*pre.ratio))
+	}
+	return pre.ack
 }

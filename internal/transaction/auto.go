@@ -36,6 +36,13 @@ type AutoLive struct {
 	Valid  bool
 }
 
+const verifyRefreshInterval = 60 * time.Second
+
+type verifiedState struct {
+	key string
+	at  time.Time
+}
+
 // AutoWriter owns the automatic queue journal until Close, even while idle.
 type AutoWriter struct {
 	mu           sync.Mutex
@@ -44,18 +51,26 @@ type AutoWriter struct {
 	a            Adapter
 	failed       bool
 	preparedOnly bool
-	verified     map[string]string
+	verified     map[string]verifiedState
+	now          func() time.Time
 }
 
 func verifiedKey(identity string, rate uint64) string {
 	return fmt.Sprintf("%s|%d", identity, rate)
 }
 
+func (w *AutoWriter) clock() time.Time {
+	if w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
 func (w *AutoWriter) markVerified(name, identity string, rate uint64) {
 	if w.verified == nil {
-		w.verified = make(map[string]string)
+		w.verified = make(map[string]verifiedState)
 	}
-	w.verified[name] = verifiedKey(identity, rate)
+	w.verified[name] = verifiedState{key: verifiedKey(identity, rate), at: w.clock()}
 }
 
 func (s *Store) autoLock() string { return filepath.Join(s.Root, "auto.lock") }
@@ -326,9 +341,12 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget, li
 		fastVerified := false
 		if en.AutoStage == "prepared" && !t.Unlimited && t.Rate == old && live != nil {
 			if lv, ok := live[name]; ok && lv.Valid && lv.Index == en.Queue.Index &&
-				lv.Kind == "cake" && lv.Handle == "7f01:" && lv.Rate == old &&
-				w.verified[name] == verifiedKey(en.Queue.Identity, old) {
-				fastVerified = true
+				lv.Kind == "cake" && lv.Handle == "7f01:" && lv.Rate == old {
+				if v, ok := w.verified[name]; ok && v.key == verifiedKey(en.Queue.Identity, old) {
+					if age := w.clock().Sub(v.at); age >= 0 && age < verifyRefreshInterval {
+						fastVerified = true
+					}
+				}
 			}
 		}
 		if !fastVerified {

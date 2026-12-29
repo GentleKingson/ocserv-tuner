@@ -5,7 +5,10 @@ package ocserv
 import (
 	"context"
 	"errors"
+	"os"
 )
+
+func procGone(err error) bool { return os.IsNotExist(err) }
 
 type Sampler struct{}
 

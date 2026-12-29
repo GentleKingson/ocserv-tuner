@@ -645,7 +645,7 @@ func TestAutotuneFairPlusPathEval(t *testing.T) {
 	var tx1, tx2, ack1, ack2, sent1, sent2, out1, out2 uint64 = 100_000, 100_000, 110_000, 110_000, 110_000, 110_000, 110_000, 110_000
 	var pkt1, pkt2 uint64 = 100, 100
 	fairChanges, jitterChanges, pathActive := 0, 0, 0
-	var prevFair1, prevPath1 uint64
+	var prevFair1 uint64
 
 	for sec := 0; sec < 60; sec++ {
 		at := now.Add(time.Duration(sec) * time.Second)
@@ -698,8 +698,6 @@ func TestAutotuneFairPlusPathEval(t *testing.T) {
 				}
 			}
 			prevFair1 = st[0].FairBPS
-			_ = prevPath1
-			prevPath1 = st[0].PathBPS
 			if st[0].PathBPS != 0 {
 				pathActive++
 			}
