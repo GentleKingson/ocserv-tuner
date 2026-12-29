@@ -271,6 +271,9 @@ func workerTunnel(proc, dir, group, device string) bool {
 	found := false
 	for _, fd := range fds {
 		info, err := system.Read(filepath.Join(dir, fd.Name()))
+		if os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
 			return false
 		}

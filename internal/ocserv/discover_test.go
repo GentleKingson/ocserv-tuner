@@ -58,8 +58,11 @@ func TestDiscoverUnits(t *testing.T) {
 	if err != nil || e != nil || len(got) != 2 || got[0].Settings["udp-port"] != "443" || strings.Contains(string(data), "secret") {
 		t.Fatal(got, e)
 	}
-	got, e = Discover(t.Context(), Options{Root: root, Config: "/custom", Units: []Unit{{Service: "ocserv.service", Args: []string{"ocserv", "-c", "/other"}}}})
-	if e != nil || len(got) != 1 || len(got[0].Candidates) < 2 {
+	got, e = Discover(t.Context(), Options{Root: root, Config: "/custom", Units: []Unit{
+		{Service: "ocserv.service", Args: []string{"ocserv", "-c", "/other"}},
+		{Service: "ocserv-tuner-autotune.service", Args: []string{"/usr/local/sbin/ocserv-tuner", "autotune", "run"}},
+	}})
+	if e != nil || len(got) != 1 || len(got[0].Candidates) < 2 || !TunerUnit("ocserv-tuner-autotune.service") {
 		t.Fatal(got, e)
 	}
 }

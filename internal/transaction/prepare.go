@@ -35,11 +35,11 @@ func (w *AutoWriter) Prepare(ctx context.Context, target AutoTarget, device stri
 			return w.a.Execute(ctx, en, Verify)
 		}
 	}
-	q, err := network.ReadQueueAt(ctx, w.a.Run, device, w.a.Root)
+	q, err := network.ReadImplicitTunnelForPrepareAt(ctx, w.a.Run, device, w.a.Root)
 	if err != nil {
 		return err
 	}
-	if !q.Tunnel || q.Index != target.Index || q.Identity != target.Identity || q.Kind != "fq_codel" || q.Handle != "0:" {
+	if !q.Tunnel || q.Index != target.Index || q.Identity != target.Identity || q.Handle != "0:" || (q.Kind != "fq_codel" && q.Kind != "fq") {
 		return ErrDrift
 	}
 	d := q
@@ -59,7 +59,12 @@ func (w *AutoWriter) Prepare(ctx context.Context, target AutoTarget, device stri
 	}
 	en.AutoStage = "prepared"
 	if err := w.a.Execute(ctx, en, Verify); err != nil {
-		return errors.Join(err, w.forget(path))
+		if w.a.tunnelGone(ctx, en) {
+			return errors.Join(err, w.forget(path))
+		}
+		// PrepareCAKEAt already installed unlimited cake/7f01:; save the prepared
+		// WAL entry so recovery/subsequent ticks continue tracking ownership.
+		return errors.Join(err, save(path, en))
 	}
 	return save(path, en)
 }

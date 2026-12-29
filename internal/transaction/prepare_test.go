@@ -179,3 +179,102 @@ func TestAutoPreparedCrash(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoPreparedDisconnectDuringSync(t *testing.T) {
+	f := autoSetup(t)
+	ctx := t.Context()
+	for _, name := range []string{"tun0", "tun1"} {
+		for _, key := range []string{"rx_packets", "tx_packets", "rx_bytes", "tx_bytes"} {
+			fixtureFile(t, filepath.Join(f.a.Root, "sys/class/net", name, "statistics", key), "0")
+		}
+	}
+	run := f.a.Run
+	tun0Gone := false
+	f.a.Run = func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+		if cmd == "tc" && args[1] == "-s" {
+			return []byte(`[{"root":true,"kind":"fq_codel","handle":"0:","bytes":0,"packets":0,"backlog":0,"qlen":0}]`), nil
+		}
+		if cmd == "ip" && args[len(args)-1] == "show" {
+			if tun0Gone {
+				return []byte(`[{"ifindex":1,"ifname":"lo"},{"ifindex":4,"ifname":"tun1"}]`), nil
+			}
+			return []byte(`[{"ifindex":1,"ifname":"lo"},{"ifindex":3,"ifname":"tun0"},{"ifindex":4,"ifname":"tun1"}]`), nil
+		}
+		return run(ctx, cmd, args...)
+	}
+	f.w.a = f.a
+	for _, name := range []string{"tun0", "tun1"} {
+		free := f.targets[name]
+		free.Rate, free.Unlimited = 0, true
+		if err := f.w.Prepare(ctx, free, name); err != nil {
+			t.Fatal(name, err)
+		}
+	}
+	if err := f.w.Sync(ctx, f.targets); err != nil {
+		t.Fatal(err)
+	}
+	// Disconnect tun0 between collect() and Sync() while targets still lists both.
+	tun0Gone = true
+	if err := os.RemoveAll(filepath.Join(f.a.Root, "sys/class/net/tun0")); err != nil {
+		t.Fatal(err)
+	}
+	updated := map[string]AutoTarget{
+		"tun0": f.targets["tun0"],
+		"tun1": {Index: f.targets["tun1"].Index, Identity: f.targets["tun1"].Identity, Rate: 1200000},
+	}
+	if err := f.w.Sync(ctx, updated); err != nil {
+		t.Fatalf("disconnect of tun0 aborted Sync: %v", err)
+	}
+	if f.rates[4] != 1200000 {
+		t.Fatalf("tun1 rate lost on tun0 disconnect: %v", f.rates)
+	}
+	if _, err := os.Stat(f.w.path(3)); !os.IsNotExist(err) {
+		t.Fatalf("stale journal remained for disconnected tun0: %v", err)
+	}
+}
+
+func TestAutoPreparedDefaultFQ(t *testing.T) {
+	f := autoSetup(t)
+	ctx := t.Context()
+	delete(f.targets, "tun1")
+	fixtureFile(t, filepath.Join(f.a.Root, "proc/sys/net/core/default_qdisc"), "fq")
+	for _, key := range []string{"rx_packets", "tx_packets", "rx_bytes", "tx_bytes"} {
+		fixtureFile(t, filepath.Join(f.a.Root, "sys/class/net/tun0/statistics", key), "0")
+	}
+	const implicitFQ = `[{"kind":"fq","handle":"0:","root":true,"options":{"limit":10000,"flow_limit":100,"buckets":1024,"orphan_mask":1023,"bands":3,"priomap ":[1,2,2,2,1,2,0,0,1,1,1,1,1,1,1,1],"weights ":[589824,196608,65536],"quantum":2668,"initial_quantum":13340,"low_rate_threshold":68750,"refill_delay":40000,"timer_slack":10000,"horizon":10000000,"horizon_drop":null,"offload_horizon":0}}]`
+	run := f.a.Run
+	f.a.Run = func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+		if cmd == "tc" && args[1] == "-s" {
+			return []byte(`[{"root":true,"kind":"fq","handle":"0:","bytes":0,"packets":0,"backlog":0,"qlen":0}]`), nil
+		}
+		if cmd == "tc" && args[1] == "-d" {
+			if _, cake := f.rates[3]; !cake {
+				return []byte(implicitFQ), nil
+			}
+		}
+		return run(ctx, cmd, args...)
+	}
+	f.a.sendQueue = func(_ context.Context, msg []byte) error {
+		order := binary.NativeEndian
+		idx := int(order.Uint32(msg[20:]))
+		rate := order.Uint64(msg[56:]) * 8
+		f.writes = append(f.writes, rate)
+		f.rates[idx] = rate
+		return nil
+	}
+	f.w.a = f.a
+	free := f.targets["tun0"]
+	free.Rate, free.Unlimited = 0, true
+	if err := f.w.Prepare(ctx, free, "tun0"); err != nil {
+		t.Fatalf("Prepare failed on default_qdisc=fq: %v", err)
+	}
+	if err := f.w.Sync(ctx, f.targets); err != nil {
+		t.Fatalf("Sync failed on fq-prepared tunnel: %v", err)
+	}
+	if f.rates[3] != 800000 {
+		t.Fatalf("unexpected rate: %v", f.rates)
+	}
+	if err := f.w.Close(ctx); err != nil || f.rates[3] != 0 {
+		t.Fatalf("Close failed on fq-prepared tunnel: err=%v rates=%v", err, f.rates)
+	}
+}

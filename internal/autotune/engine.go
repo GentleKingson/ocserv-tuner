@@ -1,12 +1,22 @@
 package autotune
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
 	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/ocserv"
 	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
 )
+
+func pathFingerprint(exit string) string {
+	if exit == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(exit))
+	return hex.EncodeToString(sum[:8])
+}
 
 // Status is deliberately separate from the private sampling data.
 type Status struct {
@@ -25,6 +35,7 @@ type SessionStatus struct {
 	TCPAt, TUNAt, QueueAt                                                time.Time       `json:",omitzero"`
 	UDPStart, UDPEnd                                                     time.Time       `json:",omitzero"`
 	UDPState                                                             string          `json:",omitzero"`
+	PathKey                                                              string          `json:",omitempty"`
 	PreviousPhase, Queue                                                 string
 	PreviousPathBPS, SentDelta, DequeuedBytes, DeviceDrops, DataSegments uint64
 	IntervalUS                                                           int64
@@ -220,6 +231,7 @@ func (e *engine) step(at time.Time, rows []reading, preview bool) ([]SessionStat
 		v.QueueStats = sample.QueueStats
 		v.TCPAt, v.TUNAt, v.QueueAt = sample.At, sample.TUNAt, sample.QueueAt
 		v.UDPStart, v.UDPEnd, v.UDPState = m.udpStart, m.udpEnd, m.udpState
+		v.PathKey = pathFingerprint(sample.exit)
 		v.Phase = m.control.phase
 		if v.Phase == "" {
 			v.Phase = "learn"

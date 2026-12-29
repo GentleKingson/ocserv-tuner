@@ -98,6 +98,9 @@ func pendingDevice(proc, peer, main, service string) (string, error) {
 	}
 	for _, fd := range fds {
 		info, err := system.Read(filepath.Join(dir, fd.Name()))
+		if os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
 			return "", err
 		}

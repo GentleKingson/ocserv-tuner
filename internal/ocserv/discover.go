@@ -128,7 +128,7 @@ func units(ctx context.Context, service string) []Unit {
 }
 
 func TunerUnit(name string) bool {
-	return name == system.RecoveryUnit || name == "ocserv-tuner-qdisc.service" || strings.HasPrefix(name, "ocserv-tuner-rollback@") || strings.HasPrefix(name, "ocserv-tuner-rollback-")
+	return name == system.RecoveryUnit || name == "ocserv-tuner-qdisc.service" || name == "ocserv-tuner-autotune.service" || strings.HasPrefix(name, "ocserv-tuner-rollback@") || strings.HasPrefix(name, "ocserv-tuner-rollback-")
 }
 func Discover(ctx context.Context, o Options) ([]system.Instance, error) {
 	if o.Root == "" {

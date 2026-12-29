@@ -75,7 +75,7 @@ func buildQueueRequest(q QueueImage, before *QueueImage, prepare bool) ([]byte, 
 		switch {
 		case before == nil:
 			return nil, fmt.Errorf("missing expected root")
-		case before.Handle == "0:" && before.Kind == "fq_codel":
+		case before.Handle == "0:" && (before.Kind == "fq_codel" || prepare && before.Kind == "fq"):
 			if q.Kind == "cake" && q.Options["bandwidth"] == 0 && !prepare {
 				return nil, fmt.Errorf("cannot create unlimited CAKE")
 			}

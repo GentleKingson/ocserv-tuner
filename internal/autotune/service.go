@@ -139,6 +139,8 @@ func run(ctx context.Context, service, socket string, prepareOnly bool) (err err
 	var e engine
 	defer e.udp.stop()
 	message := "READY=1\nWATCHDOG=1"
+	const maxCollectFailures = 3
+	collectFailures := 0
 	for {
 		next := time.Now().Add(time.Second)
 		e.prepared, err = w.Prepared()
@@ -152,24 +154,34 @@ func run(ctx context.Context, service, socket string, prepareOnly bool) (err err
 			return nil
 		}
 		if err != nil {
-			return err
+			collectFailures++
+			fmt.Fprintf(os.Stderr, "autotune collect warning (%d/%d): %v\n", collectFailures, maxCollectFailures, err)
+			if collectFailures >= maxCollectFailures {
+				return err
+			}
+			if _, werr := conn.Write([]byte(message)); werr != nil {
+				return werr
+			}
+			message = "WATCHDOG=1"
+		} else {
+			collectFailures = 0
+			at := time.Now()
+			views, targets := e.step(at, rows, prepareOnly)
+			// Finish an in-flight queue transaction before restoring on stop.
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			err = w.Sync(writeCtx, targets)
+			cancel()
+			if err != nil {
+				return err
+			}
+			if err = publish(Status{At: at, Service: service, Sessions: views, Resources: e.resources, CollectUS: at.Sub(e.started).Microseconds(), AppliedAt: time.Now()}); err != nil {
+				return err
+			}
+			if _, err = conn.Write([]byte(message)); err != nil {
+				return err
+			}
+			message = "WATCHDOG=1"
 		}
-		at := time.Now()
-		views, targets := e.step(at, rows, prepareOnly)
-		// Finish an in-flight queue transaction before restoring on stop.
-		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		err = w.Sync(writeCtx, targets)
-		cancel()
-		if err != nil {
-			return err
-		}
-		if err = publish(Status{At: at, Service: service, Sessions: views, Resources: e.resources, CollectUS: at.Sub(e.started).Microseconds(), AppliedAt: time.Now()}); err != nil {
-			return err
-		}
-		if _, err = conn.Write([]byte(message)); err != nil {
-			return err
-		}
-		message = "WATCHDOG=1"
 		// Serialize admission with journal updates. Never process a queued
 		// request after the connecting script has already returned.
 		if err := listener.SetDeadline(next); err != nil && ctx.Err() == nil {

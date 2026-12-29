@@ -303,7 +303,7 @@ func (e *engine) collect(ctx context.Context, service, socket string) ([]reading
 			r.skip = "missing queue or TX counters"
 		case proto == "tcp" && s.BBR && r.sample.exit == "":
 			r.skip = "unverified route"
-		case !owned && (q.Kind != "fq_codel" || q.Handle != "0:"):
+		case !owned && (q.Handle != "0:" || (q.Kind != "fq_codel" && q.Kind != "fq")):
 			r.skip = "unsupported or custom queue"
 		case e.prepared != nil && !owned:
 			r.skip = "not prepared at connect"
@@ -312,8 +312,8 @@ func (e *engine) collect(ctx context.Context, service, socket string) ([]reading
 		case e.resources.Stop:
 			r.skip = e.resources.Reason
 		case !owned && (old == nil || old.skip != "" || old.session.Identity != s.Identity):
-			image, err := network.ReadQueue(ctx, system.Exec, s.Device)
-			if err != nil || !image.Tunnel || image.Identity != s.Identity || image.Kind != "fq_codel" || image.Handle != "0:" {
+			image, err := network.ReadImplicitTunnelForPrepareAt(ctx, system.Exec, s.Device, "/")
+			if err != nil || !image.Tunnel || image.Identity != s.Identity || image.Handle != "0:" || (image.Kind != "fq_codel" && image.Kind != "fq") {
 				r.skip = "cannot restore queue or dependent filters"
 			}
 		}

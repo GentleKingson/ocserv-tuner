@@ -27,6 +27,7 @@ type Sample struct {
 	TX, Drops, Packets, Backlog, Native, Fair uint64
 	Dequeued, DeviceDrops                     uint64
 	exit                                      string
+	PathKey                                   string
 	paused                                    bool // exclude this interval from demand time, never from safety counters
 	Queue                                     string
 	Delay, Peak                               time.Duration
@@ -131,6 +132,9 @@ type trialFailure struct {
 func (c *Control) Step(s Sample) Decision {
 	c.candidate10 = 0
 	c.demandPaused = false
+	if s.exit == "" && s.PathKey != "" {
+		s.exit = s.PathKey
+	}
 	if s.TCP != nil && c.prev.TCP != nil {
 		s.RwndLimited = s.TCP.RwndUS > c.prev.TCP.RwndUS
 	}
@@ -222,7 +226,7 @@ func (c *Control) advance(s Sample) string {
 	c.changed = false
 	if s.Queue != p.Queue || !p.QueueValid {
 		// A replacement starts a new counter epoch. Never subtract across it.
-		if changed || c.resumeRate != 0 && p.Queue == "cake/7f01:" && s.Queue == "fq_codel/0:" {
+		if changed || c.resumeRate != 0 && p.Queue == "cake/7f01:" && (s.Queue == "fq_codel/0:" || s.Queue == "fq/0:") {
 			c.guard = s
 			return "queue transition"
 		}
@@ -409,7 +413,7 @@ func (c *Control) advance(s Sample) string {
 		}
 		w = summarize(c.window)
 	}
-	if !w.stable || w.ack*w.ratio >= 1<<61 || !w.delays && s.Queue != "fq_codel/0:" {
+	if !w.stable || w.ack*w.ratio >= 1<<61 || !w.delays && s.Queue != "fq_codel/0:" && s.Queue != "fq/0:" {
 		return "no stable reference"
 	}
 	if c.retry.backoff != 0 {

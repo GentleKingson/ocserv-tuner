@@ -129,8 +129,9 @@ func (w *AutoWriter) entries() (map[string]Entry, error) {
 			continue
 		}
 		q, d, scope := en.Queue, en.Desired, en.Operation.Scope
-		if q == nil || d == nil || en.Persistent || en.Operation.Kind != "qdisc" ||
-			!q.Tunnel || q.Kind != "fq_codel" || q.Handle != "0:" || !q.SameDevice(*d) ||
+		validInitial := q != nil && q.Tunnel && q.Handle == "0:" && (q.Kind == "fq_codel" || en.AutoStage != "" && q.Kind == "fq")
+		if !validInitial || d == nil || en.Persistent || en.Operation.Kind != "qdisc" ||
+			!q.SameDevice(*d) ||
 			d.Kind != "cake" || d.Handle != "7f01:" || en.PreviousRate%8 != 0 ||
 			en.Operation.Target != d.Value() || en.PreviousUnlimited && (en.PreviousRate != 0 || d.Options["bandwidth"] == 0) ||
 			scope.Device != q.Device || scope.Index != q.Index || scope.Identity != q.Identity ||
@@ -144,7 +145,11 @@ func (w *AutoWriter) entries() (map[string]Entry, error) {
 			continue
 		}
 		if en.AutoStage != "" {
-			if _, e := network.Rebuild(*q); e != nil || en.UndoMTU != 0 || en.Operation.Before != "fq_codel" ||
+			var rebuildErr error
+			if q.Kind == "fq_codel" {
+				_, rebuildErr = network.Rebuild(*q)
+			}
+			if rebuildErr != nil || en.UndoMTU != 0 || en.Operation.Before != q.Kind ||
 				en.AutoStage != "prepared" && (en.AutoStage != "preparing" || d.Options["bandwidth"] != 0 || en.PreviousRate != 0) {
 				err = errors.Join(err, fmt.Errorf("%s: %w", path, ErrIntegrity))
 				continue
@@ -153,6 +158,19 @@ func (w *AutoWriter) entries() (map[string]Entry, error) {
 		entries[q.Device] = en
 	}
 	return entries, err
+}
+
+func (w *AutoWriter) targetDisconnected(ctx context.Context, name string, t AutoTarget) bool {
+	if _, err := network.TunnelIdentityAt(w.a.Root, name, t.Index); err == nil || !os.IsNotExist(err) {
+		return false
+	}
+	host, rest, _ := strings.Cut(t.Identity, "/")
+	ns, _, _ := strings.Cut(rest, "/")
+	en := Entry{
+		Queue:     &network.QueueImage{Device: name, Index: t.Index, Identity: t.Identity, Tunnel: true},
+		Operation: tuning.Operation{Scope: tuning.ScopeKey{Host: host, Namespace: ns, Device: name, Index: t.Index, Identity: t.Identity}},
+	}
+	return w.a.tunnelGone(ctx, en)
 }
 
 func (w *AutoWriter) undo(ctx context.Context, en Entry) error {
@@ -237,12 +255,18 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) er
 		if other := indices[t.Index]; other != "" && other != name {
 			return ErrDrift
 		}
-		indices[t.Index] = name
 		en, exists := entries[name]
 		if !exists {
-			if w.preparedOnly || t.Unlimited {
+			if w.preparedOnly {
+				if w.targetDisconnected(ctx, name, t) {
+					continue
+				}
 				return ErrAuthorization
 			}
+			if t.Unlimited {
+				return ErrAuthorization
+			}
+			indices[t.Index] = name
 			host, rest, _ := strings.Cut(t.Identity, "/")
 			ns, _, _ := strings.Cut(rest, "/")
 			op := tuning.Operation{Kind: "qdisc", Key: "qdisc", Before: "fq_codel", Target: fmt.Sprintf("cake %d", t.Rate),
@@ -255,6 +279,7 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) er
 			tighten = append(tighten, name)
 			continue
 		}
+		indices[t.Index] = name
 		if w.preparedOnly && en.AutoStage != "prepared" {
 			return ErrAuthorization
 		}
@@ -265,6 +290,13 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) er
 			continue
 		}
 		if err := w.a.Execute(ctx, en, Verify); err != nil {
+			if en.AutoStage == "prepared" && w.targetDisconnected(ctx, name, t) {
+				delete(entries, name)
+				if ferr := w.forget(w.path(en.Queue.Index)); ferr != nil && !os.IsNotExist(ferr) {
+					return fmt.Errorf("%s: %w", name, ferr)
+				}
+				continue
+			}
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		old := en.Desired.Options["bandwidth"]
@@ -275,7 +307,15 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) er
 		}
 	}
 	for _, name := range append(tighten, relax...) {
-		if err := w.set(ctx, entries[name], targets[name].Rate); err != nil {
+		en := entries[name]
+		if err := w.set(ctx, en, targets[name].Rate); err != nil {
+			if en.AutoStage == "prepared" && w.targetDisconnected(ctx, name, targets[name]) {
+				delete(entries, name)
+				if ferr := w.forget(w.path(en.Queue.Index)); ferr != nil && !os.IsNotExist(ferr) {
+					return fmt.Errorf("%s: %w", name, ferr)
+				}
+				continue
+			}
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
@@ -285,6 +325,12 @@ func (w *AutoWriter) sync(ctx context.Context, targets map[string]AutoTarget) er
 				continue
 			}
 			if err := w.undo(ctx, en); err != nil {
+				if en.AutoStage == "prepared" && w.targetDisconnected(ctx, name, AutoTarget{Index: en.Queue.Index, Identity: en.Queue.Identity}) {
+					if ferr := w.forget(w.path(en.Queue.Index)); ferr != nil && !os.IsNotExist(ferr) {
+						return fmt.Errorf("%s: %w", name, ferr)
+					}
+					continue
+				}
 				return fmt.Errorf("%s: %w", name, err)
 			}
 		}

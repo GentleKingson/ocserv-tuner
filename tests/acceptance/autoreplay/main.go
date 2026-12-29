@@ -46,8 +46,13 @@ func replay(input io.Reader) (int, error) {
 			return count, fmt.Errorf("invalid duration, MTU or counter overflow")
 		}
 		device = v.Device
+		pathKey := v.PathKey
+		if pathKey == "" {
+			pathKey = "legacy"
+		}
 		s = autotune.Sample{
 			At: v.TCPAt, TUNAt: v.TUNAt, QueueAt: v.QueueAt, TCP: v.TCP, QueueStats: v.QueueStats, Eligible: v.Protocol == "tls" && !frame.Resources.Stop, Native: v.NativeBPS, Fair: v.FairBPS,
+			PathKey:    pathKey,
 			PauseTrial: frame.Resources.Reason != "",
 			Sent:       s.Sent + v.SentDelta, Acked: s.Acked + v.AckDelta, TX: s.TX + v.TXDelta,
 			RTT: time.Duration(v.RTTUS) * time.Microsecond, Unsent: v.UnsentBytes, Retrans: v.Retrans, Segments: v.DataSegments,

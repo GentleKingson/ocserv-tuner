@@ -1,0 +1,82 @@
+name: Autotune Eval
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: Scenario set to evaluate
+        type: choice
+        options: [quick, full]
+        default: full
+  push:
+    branches: ["opt/autotune-*"]
+    paths:
+      - "internal/autotune/**"
+      - "internal/ocserv/autotune*"
+      - "internal/network/qdisc*"
+      - "internal/network/query_linux.go"
+      - "internal/transaction/auto.go"
+      - "internal/transaction/prepare.go"
+      - "tests/acceptance/autotune-driver.sh"
+      - "tests/acceptance/autoreplay/**"
+      - ".github/workflows/autotune-eval.yml"
+permissions:
+  contents: read
+jobs:
+  eval:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: >-
+          ${{ inputs.scenarios == 'quick'
+              && fromJSON('["steady-10m-150ms","dynamic-20m-10m-20m"]')
+              || fromJSON('["steady-10m-150ms","narrow-3m-220ms","dynamic-20m-10m-20m","loss-10m-180ms-0.8pct","default-fq-10m-150ms"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install tools and verify kernel modules
+        run: |
+          sudo apt-get update -o APT::Update::Error-Mode=any
+          sudo apt-get install -y --no-install-recommends ocserv openconnect iproute2 ethtool nftables openssl iputils-ping
+          for mod in sch_cake sch_netem ifb tcp_bbr; do
+            sudo modprobe "$mod" 2>/dev/null || true
+          done
+          if [[ ! -d /sys/module/sch_cake ]] || [[ ! -d /sys/module/sch_netem ]] || [[ ! -d /sys/module/ifb ]]; then
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+            for mod in sch_cake sch_netem ifb tcp_bbr; do
+              sudo modprobe "$mod"
+            done
+          fi
+          test -d /sys/module/sch_cake
+          test -d /sys/module/sch_netem
+          test -d /sys/module/ifb
+          test -c /dev/net/tun
+      - name: Build binaries
+        run: |
+          mkdir -p build
+          go build -o build/ocserv-tuner ./cmd/ocserv-tuner
+          for tool in autoload autoecho autostats autoreplay; do
+            go build -o "build/$tool" "./tests/acceptance/$tool"
+          done
+      - name: Run isolated autotune evaluation (${{ matrix.scenario }})
+        run: |
+          sudo bash tests/acceptance/autotune-driver.sh "eval-out/${{ matrix.scenario }}" "${{ matrix.scenario }}"
+          {
+            echo "### ${{ matrix.scenario }}"
+            echo '```json'
+            cat "eval-out/${{ matrix.scenario }}/summary.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload evaluation artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: autotune-eval-${{ matrix.scenario }}-${{ github.run_id }}
+          path: eval-out/${{ matrix.scenario }}
+          retention-days: 7
