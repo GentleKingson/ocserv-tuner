@@ -477,6 +477,15 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 		if _, err := network.ReadQueueAt(ctx, run, "vpns0", root); err == nil {
 			t.Fatal("ignored class")
 		}
+		plainTextRun := func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+			if strings.Join(args, " ") == "-j class show dev vpns0" {
+				return []byte("class htb 1:1 root\n"), nil
+			}
+			return a.Run(ctx, cmd, args...)
+		}
+		if _, err := network.ReadQueueAt(ctx, plainTextRun, "vpns0", root); err == nil {
+			t.Fatal("ignored plain-text class from -j class show")
+		}
 		plain, dumpErr = "", os.ErrPermission
 		if _, err := network.ReadQueueAt(ctx, run, "vpns0", root); !errors.Is(err, os.ErrPermission) {
 			t.Fatal(err)
@@ -543,6 +552,24 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 		if queue != codel {
 			t.Fatal(queue)
 		}
+		// iproute2 6.1 (Ubuntu 24.04 / Debian 12) ignores -j for `tc class show`
+		// and prints plain text directly whenever active CAKE flows exist.
+		classes = "class cake 7f01:17e parent 7f01: \nclass cake 7f01:2a parent 7f01: \n"
+		if err := adapter.Execute(ctx, en, Trial); err != nil {
+			t.Fatal("trial with plain-text CAKE classes:", err)
+		}
+		if err := adapter.Execute(ctx, en, Verify); err != nil {
+			t.Fatal("verify with plain-text CAKE classes:", err)
+		}
+		classes = "class htb 7f01:17e parent 7f01:\n"
+		if err := adapter.Execute(ctx, en, Verify); err == nil {
+			t.Fatal("ignored foreign plain-text class on CAKE")
+		}
+		classes = "class cake 7f01:17e parent 7f01:\n"
+		if err := adapter.Execute(ctx, en, Undo); err != nil {
+			t.Fatal("undo with plain-text CAKE classes:", err)
+		}
+		classes = `[{"class":"cake","handle":"7f01:17e","parent":"7f01:"}]`
 		// A process can die on either side of the kernel's acknowledgement.
 		for _, changed := range []bool{false, true} {
 			store := testStore(t)

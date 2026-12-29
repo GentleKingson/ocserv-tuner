@@ -212,14 +212,22 @@ func readQueueForUndoAt(ctx context.Context, run system.Command, dev, root strin
 		if e != nil {
 			return q, e
 		}
-		// Older iproute2 lacks JSON output for class dumps.
-		if probe.kind == "class" && len(data) == 0 {
-			plain, err := run(ctx, "tc", args[1:]...)
-			if err != nil {
-				return q, err
+		// Older iproute2 (<= 6.6, including Ubuntu 24.04 / Debian 12) lacks JSON
+		// output for class dumps: it emits nothing when empty or plain-text
+		// "class ..." lines directly even when -j is passed.
+		if probe.kind == "class" {
+			trimmed := bytes.TrimSpace(data)
+			if len(trimmed) == 0 {
+				plain, err := run(ctx, "tc", args[1:]...)
+				if err != nil {
+					return q, err
+				}
+				legacyClasses = strings.TrimSpace(string(plain))
+				data = []byte("[]")
+			} else if bytes.HasPrefix(trimmed, []byte("class ")) {
+				legacyClasses = string(trimmed)
+				data = []byte("[]")
 			}
-			legacyClasses = strings.TrimSpace(string(plain))
-			data = []byte("[]")
 		}
 		*probe.out = data
 	}
