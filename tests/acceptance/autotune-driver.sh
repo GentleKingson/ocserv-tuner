@@ -109,7 +109,7 @@ cleanup_netns() {
         ip netns del "$ns" 2>/dev/null || true
     done
     sysctl -qw "net.core.default_qdisc=$ORIG_DEFAULT_QDISC" 2>/dev/null || true
-    rm -rf "$WORK" /var/lib/ocserv-tuner/auto-queues /run/ocserv-tuner /run/ocserv-socket /run/occtl.socket
+    rm -rf "$WORK" /var/lib/ocserv-tuner /run/ocserv-tuner /run/ocserv-socket /run/occtl.socket
 }
 
 BG_PIDS=()
@@ -154,7 +154,8 @@ run_one_mode() {
     local dir="$OUT_DIR/$mode"
     mkdir -p "$dir"
     cleanup_netns
-    mkdir -p "$WORK" /var/lib/ocserv-tuner /run/ocserv-tuner
+    mkdir -p "$WORK"
+    install -d -m 700 /var/lib/ocserv-tuner /run/ocserv-tuner
     # default_qdisc is global (init_net only in Linux procfs); set on host and restore on exit.
     sysctl -qw "net.core.default_qdisc=$DEFAULT_QDISC"
 
