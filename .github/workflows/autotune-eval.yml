@@ -7,18 +7,6 @@ on:
         type: choice
         options: [quick, full]
         default: full
-  push:
-    branches: ["opt/autotune-*"]
-    paths:
-      - "internal/autotune/**"
-      - "internal/ocserv/autotune*"
-      - "internal/network/qdisc*"
-      - "internal/network/query_linux.go"
-      - "internal/transaction/auto.go"
-      - "internal/transaction/prepare.go"
-      - "tests/acceptance/autotune-driver.sh"
-      - "tests/acceptance/autoreplay/**"
-      - ".github/workflows/autotune-eval.yml"
 permissions:
   contents: read
 jobs:
