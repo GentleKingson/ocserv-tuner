@@ -252,6 +252,8 @@ EOF
     fi
 
     # 3. Run real systemd ocserv.service (and autotune service in 'on' mode) inside eval_srv
+    local ocserv_bin
+    ocserv_bin=$(command -v ocserv)
     systemctl mask --runtime ocserv.socket 2>/dev/null || true
     mkdir -p /run/systemd/system /run/systemd/system/ocserv-tuner-autotune.service.d
     cat >/run/systemd/system/ocserv.service <<EOF
@@ -260,7 +262,7 @@ Description=Isolated ocserv evaluation instance
 
 [Service]
 Type=simple
-ExecStart=/usr/sbin/ocserv --foreground --config $WORK/ocserv.conf
+ExecStart=$ocserv_bin --foreground --config $WORK/ocserv.conf
 NetworkNamespacePath=/run/netns/eval_srv
 EOF
     cat >/run/systemd/system/ocserv-tuner-autotune.service.d/eval.conf <<EOF
