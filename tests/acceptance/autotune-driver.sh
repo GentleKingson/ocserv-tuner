@@ -23,7 +23,7 @@ SCENARIO=${2:-steady-10m-150ms}
 REPO=$(realpath "$(dirname "$0")/../..")
 HERE="$REPO/tests/acceptance"
 BIN="$REPO/build"
-WORK=/run/autotune-eval
+WORK=/var/tmp/autotune-eval
 
 RATE_KBIT=${RATE_KBIT:-10000}
 DELAY_MS=${DELAY_MS:-150}
@@ -101,7 +101,7 @@ cleanup_netns() {
         ip netns del "$ns" 2>/dev/null || true
     done
     sysctl -qw "net.core.default_qdisc=$ORIG_DEFAULT_QDISC" 2>/dev/null || true
-    rm -rf "$WORK" /var/lib/ocserv-tuner/auto-queues /run/ocserv-tuner /run/ocserv-socket
+    rm -rf "$WORK" /var/lib/ocserv-tuner/auto-queues /run/ocserv-tuner /run/ocserv-socket /run/occtl.socket
 }
 
 BG_PIDS=()
@@ -179,10 +179,12 @@ run_one_mode() {
     ip netns exec eval_srv bash "$HERE/autotune-offloads.sh" eval_c1 wan1 eth0 >/dev/null
     ip netns exec eval_srv bash "$HERE/autotune-offloads.sh" eval_c2 wan2 eth0 >/dev/null
 
-    # Server sysctls & NAT inside eval_srv
+    # Server sysctls & NAT inside eval_srv (disable IPv6 to match --disable-ipv6 and avoid unsolicited RS on TUN bringup)
     ip netns exec eval_srv sysctl -qw \
         net.ipv4.ip_forward=1 \
-        net.ipv4.tcp_congestion_control=bbr
+        net.ipv4.tcp_congestion_control=bbr \
+        net.ipv6.conf.all.disable_ipv6=1 \
+        net.ipv6.conf.default.disable_ipv6=1
     ip netns exec eval_srv nft -f - <<'RULES'
 table ip evalnat {
  chain postrouting {
@@ -225,6 +227,8 @@ tcp-port = 443
 run-as-user = nobody
 run-as-group = nogroup
 socket-file = /run/ocserv-socket
+use-occtl = true
+occtl-socket-file = /run/occtl.socket
 server-cert = $WORK/test.crt
 server-key = $WORK/test.key
 device = vpns
@@ -255,19 +259,26 @@ EOF
     cat >/run/systemd/system/ocserv-tuner-autotune.service.d/eval.conf <<EOF
 [Service]
 ExecStart=
-ExecStart=/usr/local/sbin/ocserv-tuner autotune run --authorize --service ocserv.service --socket /run/ocserv-socket
+ExecStart=/usr/local/sbin/ocserv-tuner autotune run --authorize --service ocserv.service --socket /run/occtl.socket
 NetworkNamespacePath=/run/netns/eval_srv
 EOF
     systemctl daemon-reload
-    systemctl start ocserv.service
+    if ! systemctl start ocserv.service; then
+        journalctl -u ocserv.service -n 50 --no-pager >&2 || true
+        exit 1
+    fi
     for _ in {1..30}; do
-        if ip netns exec eval_srv ss -H -lnt 'sport = :443' | grep -q .; then break; fi
+        if ip netns exec eval_srv ss -H -lnt 'sport = :443' | grep -q . && [[ -S /run/occtl.socket ]]; then break; fi
         sleep 0.5
     done
     ip netns exec eval_srv ss -H -lnt 'sport = :443' | grep -q .
+    occtl --socket-file /run/occtl.socket --json show users >/dev/null
 
     if [[ $mode == on ]]; then
-        systemctl start ocserv-tuner-autotune.service
+        if ! systemctl start ocserv-tuner-autotune.service; then
+            journalctl -u ocserv-tuner-autotune.service -n 80 --no-pager >&2 || true
+            exit 1
+        fi
         # Wait until connect socket is ready AND resource monitor (PSI/CPU) has warmed up.
         for _ in {1..40}; do
             if [[ -S /run/ocserv-tuner/connect.sock ]] && [[ -f /run/ocserv-tuner/autotune.json ]] &&
@@ -278,7 +289,7 @@ EOF
             sleep 0.5
         done
         systemctl is-active --quiet ocserv-tuner-autotune.service || {
-            journalctl -u ocserv-tuner-autotune.service -n 50 --no-pager >&2 || true
+            journalctl -u ocserv-tuner-autotune.service -n 80 --no-pager >&2 || true
             exit 1
         }
     fi
