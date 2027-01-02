@@ -67,8 +67,25 @@ func monotonic() time.Duration {
 	return time.Since(start)
 }
 func (s *Store) Claim(kind string) (ID, error) {
+	id, executor, err := s.claim(kind, Options{})
+	if executor != nil {
+		executor.Close()
+	}
+	return id, err
+}
+
+// A nil executor on success means a prior invocation owns this UUID.
+func (s *Store) claim(kind string, o Options) (ID, *os.File, error) {
 	id := NewID("tx")
+	var executor *os.File
 	e := withLock(s.lockPath, false, func() error {
+		if o.RequestID != "" {
+			prior, err := s.FindRequest(o.RequestID, o.ApprovalDigest)
+			if err != nil || prior.ID != "" {
+				id = prior.ID
+				return err
+			}
+		}
 		if e := s.packageReady(); e != nil {
 			return e
 		}
@@ -80,10 +97,19 @@ func (s *Store) Claim(kind string) (ID, error) {
 		if e := mkdir(s.dir(id)); e != nil {
 			return e
 		}
-		return s.put(Status{ID: id, Kind: kind, State: Created, Boot: boot(), PID: os.Getpid(), Temporary: kind == "trial", Created: time.Now().UTC()})
+		var err error
+		executor, err = acquireLock(filepath.Join(s.dir(id), "executor.lock"), true)
+		if err != nil {
+			return err
+		}
+		return s.put(Status{ID: id, Kind: kind, State: Created, Boot: boot(), PID: os.Getpid(), Temporary: kind == "trial", Created: time.Now().UTC(),
+			RequestID: o.RequestID, ApprovalDigest: o.ApprovalDigest, ReloadVia: o.ReloadVia})
 	})
 	if e != nil {
-		return "", e
+		if executor != nil {
+			executor.Close()
+		}
+		return "", nil, e
 	}
-	return id, nil
+	return id, executor, nil
 }

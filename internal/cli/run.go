@@ -15,6 +15,7 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
+	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
 )
 
 const (
@@ -159,6 +160,9 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			command = fs.Arg(0)
 			rest := fs.Args()[1:]
 			if command == "update" || command == "uninstall" {
+				if managedFlags(fs) {
+					return fail(Invalid, errArgs)
+				}
 				return maintenanceCommand(ctx, command, rest, commonFlags{
 					lang:    *lang,
 					config:  *config,
@@ -188,6 +192,9 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	}
 	if len(pos) > 0 && !txCommand(command) {
 		return fail(Invalid, fmt.Errorf("unexpected argument %q", pos[0]))
+	}
+	if err := tf.validateManaged(fs, command, args, pos, *machine, &pf, &o); err != nil {
+		return fail(Invalid, err)
 	}
 	*machine = *machine || *format == "json"
 	if command == "recover" {
@@ -248,7 +255,12 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		if e != nil {
 			return fail(Invalid, e)
 		}
-		if *machine {
+		if pf.managed {
+			e = report.Write(out, report.New(command, struct {
+				tuning.Plan
+				ApprovalDigest string `json:"approval_digest"`
+			}{p, p.ApprovalDigest(tf.opts.ReloadVia)}))
+		} else if *machine {
 			e = report.Write(out, report.New(command, p))
 		} else {
 			e = printPlan(out, p, zh)

@@ -54,6 +54,8 @@ udp-port = 443
 run-as-user = nobody
 run-as-group = nogroup
 socket-file = /run/ocserv-socket
+use-occtl = true
+dpd = 90
 server-cert = $work/test.crt
 server-key = $work/test.key
 device = vpns
@@ -143,3 +145,4 @@ ip -n c1 route get 10.78.0.1 | grep 'dev tun0'
 "$bin/ocserv-tuner" diagnose --quick --config "$work/ocserv.conf" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d["status"]!="success" or not d["data"]["snapshot"]["instances"])'
 "$bin/ocserv-tuner" plan --quick --config "$work/ocserv.conf" --mode balanced --json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d["status"]!="success" or not d["data"]["digest"])'
 stop c1
+source "$here/managed.sh"

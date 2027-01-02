@@ -26,16 +26,20 @@ const (
 )
 
 type Status struct {
-	ID         ID            `json:"id"`
-	State      State         `json:"state"`
-	Kind       string        `json:"kind"`
-	Boot       string        `json:"boot_id"`
-	PID        int           `json:"pid"`
-	Generation uint64        `json:"generation"`
-	Deadline   time.Duration `json:"deadline_monotonic_ns"`
-	Expires    time.Time     `json:"expires"`
-	Created    time.Time     `json:"created"`
-	Temporary  bool          `json:"temporary"`
+	ID             ID            `json:"id"`
+	RequestID      string        `json:"request_id,omitempty"`
+	ApprovalDigest string        `json:"approval_digest,omitempty"`
+	ReloadVia      string        `json:"reload_via,omitempty"`
+	State          State         `json:"state"`
+	Kind           string        `json:"kind"`
+	Boot           string        `json:"boot_id"`
+	PID            int           `json:"pid"`
+	Generation     uint64        `json:"generation"`
+	Deadline       time.Duration `json:"deadline_monotonic_ns"`
+	Expires        time.Time     `json:"expires"`
+	Created        time.Time     `json:"created"`
+	Temporary      bool          `json:"temporary"`
+	CleanupPending bool          `json:"cleanup_pending,omitempty"`
 }
 type Event struct {
 	To         State
@@ -44,17 +48,22 @@ type Event struct {
 	Expected   uint64
 }
 
-func (s *Store) put(r Status) error { return save(filepath.Join(s.dir(r.ID), "state.json"), r) }
+func (s *Store) put(r Status) error {
+	return saveSynced(filepath.Join(s.dir(r.ID), "state.json"), r, s.syncStateDir)
+}
 func (s *Store) Status(id ID) (Status, error) {
 	var r Status
 	if !validID(id) {
 		return r, ErrIntegrity
 	}
-	e := load(filepath.Join(s.dir(id), "state.json"), &r)
-	if e == nil && r.ID != id {
+	if err := load(filepath.Join(s.dir(id), "state.json"), &r); err != nil {
+		return r, err
+	}
+	managed := r.RequestID != "" || r.ApprovalDigest != "" || r.ReloadVia != ""
+	if r.ID != id || managed && (!ValidRequest(r.RequestID) || !ValidApproval(r.ApprovalDigest) || r.ReloadVia != "occtl") {
 		return r, ErrIntegrity
 	}
-	return r, e
+	return r, nil
 }
 func (s *Store) History() ([]Status, error) {
 	var out []Status
@@ -120,7 +129,8 @@ func (s *Store) Transition(id ID, ev Event, now time.Duration) (State, error) {
 		if expired {
 			next = RollingBack
 		}
-		if next != RollingBack && sequence[r.State] != next && !(r.State == RollingBack && next == RecoveryRequired) && !(r.State == AwaitingConfirm && next == AwaitingConfirm && ev.Generation > r.Generation) {
+		unarmed := r.RequestID != "" && r.Generation == 0 && next == RolledBack && (r.State == Created || r.State == Preparing || r.State == RecoveryRequired)
+		if !unarmed && next != RollingBack && sequence[r.State] != next && !(r.State == RollingBack && next == RecoveryRequired) && !(r.State == AwaitingConfirm && next == AwaitingConfirm && ev.Generation > r.Generation) {
 			return fmt.Errorf("invalid transition %s to %s", r.State, next)
 		}
 		if r.Temporary && next == Committing {
@@ -135,6 +145,7 @@ func (s *Store) Transition(id ID, ev Event, now time.Duration) (State, error) {
 			r.Expires = time.Now().UTC().Add(ev.Deadline - now)
 		}
 		r.State = next
+		r.CleanupPending = next == Committed || next == RolledBack
 		r.PID = os.Getpid()
 		if e = s.put(r); e != nil {
 			return e

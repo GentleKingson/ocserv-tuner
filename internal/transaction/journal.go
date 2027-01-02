@@ -12,6 +12,9 @@ import (
 
 type Entry struct {
 	recordUndoMTU     func(uint64) error
+	bootRecovery      bool
+	localRepair       bool
+	ReloadVia         string `json:"reload_via,omitempty"`
 	AutoStage         string `json:",omitempty"` // legacy journal compatibility
 	UndoMTU           uint64 `json:",omitempty"`
 	PreviousRate      uint64 `json:",omitempty"` // legacy journal compatibility

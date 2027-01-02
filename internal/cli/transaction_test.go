@@ -16,6 +16,46 @@ import (
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
 )
 
+func TestManagedCLI(t *testing.T) {
+	const request = "35af2695-7125-4506-87c9-353b94a22f06"
+	const input = "apply --recommended --reload-via occtl --mode stability --download 500Mbps --upload 100Mbps --rtt 160ms --clients 4 --json "
+	const preview = input + "--dry-run --module ocserv "
+	const write = input + "--module ocserv --yes --alternate-access --rollback-timeout 120s --request-id " + request
+	for _, command := range []string{
+		preview + "--auto-confirm", preview + "--temporary", preview + "--allow-restart",
+		preview + "--module transport --dedicated-host", preview + "--service ocserv@other.service",
+		preview + "--replay ../system/testdata/tuning.json", preview + "--set dpd=60",
+		input + "--dry-run --module transport", input + "--dry-run --module queue",
+		write, write + " --expect-approval invalid", write + " --expect-approval " + strings.Repeat("a", 64) + " --auto-confirm",
+		"transaction status --json --request-id 00000000-0000-0000-0000-000000000000",
+		"transaction status --request-id " + request, "transaction extend 30s --json --request-id " + request,
+		"rollback tx-one --json --request-id " + request, "restore baseline --json --request-id " + request,
+		"confirm tx-one --unarmed-only --json --request-id " + request, "recover tx-one --boot --json --request-id " + request,
+	} {
+		if code, out, stderr := invoke(t, strings.Fields(command)...); code != Invalid {
+			t.Fatalf("%s: %d %s %s", command, code, out, stderr)
+		}
+	}
+	s, err := transaction.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := []string{"transaction", "status", "--request-id", request, "--json"}
+	if code := transactionCode(Transaction(t.Context(), query, s)); code != Missing {
+		t.Fatal(code)
+	}
+	id, err := s.Claim("apply")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Root, "transactions", string(id), "state.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code := transactionCode(Transaction(t.Context(), query, s)); code != Integrity {
+		t.Fatal(code)
+	}
+}
+
 func TestWriteCommands(t *testing.T) {
 	ctx := t.Context()
 	s, e := transaction.Open(filepath.Join(t.TempDir(), "store"))
@@ -111,6 +151,16 @@ func TestTrailingFlags(t *testing.T) {
 	}
 	if env, e = Transaction(ctx, []string{"rollback", id, "--yes"}, s); e != nil || env.Data.(transaction.Status).State != transaction.RolledBack {
 		t.Fatalf("trailing flag on rollback failed: env=%+v err=%v", env, e)
+	}
+	active, err := s.Claim("apply")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env, e = Transaction(ctx, []string{"recover", id, "--json"}, s); e != nil || env.Data.(transaction.Status).State != transaction.RolledBack {
+		t.Fatal(env, e)
+	}
+	if got, err := s.Active(); err != nil || got.ID != active || got.State != transaction.Created {
+		t.Fatal(got, err)
 	}
 
 	// Trailing --json / --lang / --help through Run for positional transaction commands.

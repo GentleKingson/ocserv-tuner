@@ -125,8 +125,38 @@ systemctl list-timers --all 'ocserv-tuner-rollback-*'
 2. 进程意外中断或处于待恢复状态时，运行 `sudo ocserv-tuner recover` 触发幂等恢复。已经 `COMMITTED` 的事务不会被迟到的定时器撤销。
 3. 遇到外部手工修改导致的冲突（`ErrDrift`）或返回退出码 `10`（部分恢复）时，先保留 `/var/lib/ocserv-tuner/transactions/<id>` 下的现场记录，不要手动删除锁文件 `/run/ocserv-tuner/tuner.lock` 或伪造状态文件。核对冲突文件和内核值、确保 `ocserv --test-config` 通过后，再重新执行 `sudo ocserv-tuner recover`。
 
+恢复按事务记录的启动 ID 判断是否重启。同次启动先比对再还原。跨重启时，`ocserv` 只还原并检查配置，不重载尚未启动的服务。只改过运行值的 `sysctl` 保留新内核的值，无需显式启动配置。只要有持久化准备记录，Tuner 就先逆序还原文件，再逐键核对新内核与恢复后的启动配置，不会写回上次运行值。启动值未知、不一致、文件冲突或日志残缺时，按错误列出的键人工核对后再恢复。
+
+对于[受管事务](managed.md)，使用原应用 UUID 查询，禁止用 `rollback` 代替定向撤销。普通本机命令和缺少重载字段的旧日志仍沿用原有重载方式。
+
 > [!TIP]
 > `/var/lib/ocserv-tuner/` 下的快照和日志可能包含你的主机配置内容，排查时请勿整份公开贴到外部渠道。
+
+### 受管服务换进程后如何在本次启动内恢复
+
+仅适用于受管事务已经进入 `RECOVERY_REQUIRED`，且原 ocserv 进程已退出。通过独立管理通道操作，先核对事务 ID `tx`、原应用 UUID `request` 和获批配置路径。以下两次写操作使用本机管理员的 `recover`，不带 `--request-id`。受管确认、受管撤销和定时器不能替代人工修复。
+
+如果只调过 `transport`，无需为了旧 PID 停服。先确认内核值已还原、当前服务和默认套接字正常，再直接执行下方最后两条命令。内核值冲突或无法核实当前服务时，事务继续等待人工处理。
+
+如果调过 ocserv，**停服会中断 VPN 连接**。先核对替换实例的用途，确认维护窗口后停止服务。确保 `ocserv.service` 下次启动使用原配置路径；若改过单元文件，恢复后执行 `sudo systemctl daemon-reload`。
+
+```sh
+sudo systemctl stop ocserv.service
+sudo ocserv-tuner recover "$tx" --json
+sudo ocserv-tuner recover --startup-check ocserv.service
+```
+
+停服时第一次 `recover` 仍返回 `10` 和 `RECOVERY_REQUIRED`。Tuner 核对原文件并运行 `ocserv --test-config`，检查 systemd 已加载单元且处于 `inactive/dead`、主进程和控制进程均已退出、进程表无接管实例、默认控制套接字未占用。**仅当 `--startup-check` 返回 `0` 时才能启动服务**。若仍阻塞，核查配置冲突、残留进程、控制套接字或管理器错误，修复后重试，不能跳过启动保护。
+
+```sh
+sudo systemctl start ocserv.service
+sudo systemctl is-active ocserv.service
+sudo occtl --json show status
+sudo ocserv-tuner recover "$tx" --json
+sudo ocserv-tuner transaction status --request-id "$request" --json
+```
+
+服务就绪后再次恢复。Tuner 复核运行中的实例、已恢复的值、路由和监听状态，不重载新实例。核对原事务和回执均为 `ROLLED_BACK`，再验证 VPN 重连和业务流量。仅通过启动检查或仅看到服务在线都不能当作事务完成。
 
 ## 退出码速查
 
@@ -136,6 +166,8 @@ systemctl list-timers --all 'ocserv-tuner-rollback-*'
 | `1` | 一般错误 | 命令执行失败或前置 systemd 检查未通过 |
 | `2` | 参数无效 | 未知子命令、非法参数值或缺少必填开关 |
 | `3` | 权限不足 | 写操作未使用 root，或缺少 `--yes` / `--alternate-access` / `--allow-restart` |
+| `6` | 未找到受管请求 | 事务目录可读，但尚未查到对应 UUID；不可据此解除互斥 |
+| `7` | 现场或审批冲突 | 操作与预览不符、计划变空或同一 UUID 已绑定其他审批 |
 | `8` | 事务忙 | 已有活动事务，或试图对 `--temporary` 试用执行 `confirm` |
 | `9` | 已自动回退 | 应用阶段出错（如 `sysctl.d` 键冲突）且已自动恢复原值 |
 | `10` | 恢复未完成 | 回滚时遇到外部修改冲突，需人工核查后再跑 `recover` |

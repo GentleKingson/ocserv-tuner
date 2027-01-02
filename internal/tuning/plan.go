@@ -8,22 +8,26 @@ import (
 	"strings"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
+	"github.com/GentleKingson/ocserv-tuner/internal/network"
+	"github.com/GentleKingson/ocserv-tuner/internal/ocserv"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
 
 type Operation struct {
-	Restore    string   `json:"restore,omitempty"`
-	Kind       string   `json:"kind"`
-	Key        string   `json:"key"`
-	Scope      ScopeKey `json:"scope"`
-	Before     string   `json:"before"`
-	Target     string   `json:"target"`
-	DependsOn  []string `json:"depends_on,omitempty"`
-	Activation string   `json:"activation"`
-	Risk       string   `json:"risk"`
-	Recovery   string   `json:"recovery"`
-	FlowLimit  uint64   `json:"flow_limit,omitempty"` // legacy persisted snapshot/plan compatibility
+	Restore    string              `json:"restore,omitempty"`
+	Kind       string              `json:"kind"`
+	Key        string              `json:"key"`
+	Scope      ScopeKey            `json:"scope"`
+	Before     string              `json:"before"`
+	Target     string              `json:"target"`
+	DependsOn  []string            `json:"depends_on,omitempty"`
+	Activation string              `json:"activation"`
+	Risk       string              `json:"risk"`
+	Recovery   string              `json:"recovery"`
+	FlowLimit  uint64              `json:"flow_limit,omitempty"` // legacy persisted snapshot/plan compatibility
+	Control    *ocserv.Control     `json:"control,omitempty"`
+	BootBefore *network.Definition `json:"boot_before,omitempty"`
 }
 
 func (op Operation) Identity() string {
@@ -51,6 +55,33 @@ func (p Plan) Hash() string {
 	p.Digest = ""
 	b, _ := json.Marshal(p)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+// ApprovalDigest binds the executable projection, not sampled headroom or
+// diagnostic prose. Hash remains the checksum of the entire stored plan.
+func (p Plan) ApprovalDigest(reload string) string {
+	if p.Intent.Mode == "" {
+		p.Intent.Mode = Auto
+	}
+	projection := struct {
+		Version        int
+		Schema         int
+		Tool           string
+		Rules          int
+		BootID         string
+		Instances      []string
+		Intent         Intent
+		Mode           Mode
+		Operations     []Operation
+		RequiredChecks []string
+		ReloadVia      string
+	}{2, p.Schema, p.Tool, p.Rules, p.BootID, p.Instances, p.Intent, p.Mode, p.Operations, p.RequiredChecks, reload}
+	b, _ := json.Marshal(projection)
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+func (p Plan) Approved(reload, expected string) bool {
+	return len(p.Operations) > 0 && p.Cost.Peak <= p.Budget && p.ApprovalDigest(reload) == expected
 }
 
 func order(in []Operation) ([]Operation, error) {

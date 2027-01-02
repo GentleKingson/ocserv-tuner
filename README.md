@@ -89,6 +89,7 @@ sudo ocserv-tuner confirm <事务ID>
 
 - [调优指南](docs/tuning.md)：5 种模式的区别、受控参数清单、预算规则与按账号试用 `no-udp` + BBR。
 - [事务与恢复](docs/recovery.md)：systemd 恢复单元配置、事务状态机、异常排障与退出码说明。
+- [受管事务](docs/managed.md)：v0.3.0 候选接口，按审批指纹应用、用原请求 UUID 核实状态、恢复和读取脱敏回执。安装不会授予远程写权限。
 - [构建与发布](MAINTAINING.md)：从源码编译、本地检查、打包签名与发布流程。
 
 ## 从源码构建

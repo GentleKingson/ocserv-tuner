@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GentleKingson/ocserv-tuner/internal/ocserv"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
 )
@@ -22,15 +23,17 @@ const (
 )
 
 type Runtime struct {
-	Arm     func(context.Context, string, uint64, time.Duration) error
-	Disarm  func(context.Context, string, uint64) error
-	Prepare func(context.Context, tuning.Operation, bool) (Entry, error)
-	Execute func(context.Context, Entry, Phase) error
-	Check   func(context.Context, tuning.Plan) (Health, error)
+	Arm             func(context.Context, string, uint64, time.Duration) error
+	Disarm          func(context.Context, string, uint64) error
+	Prepare         func(context.Context, tuning.Operation, bool) (Entry, error)
+	Execute         func(context.Context, Entry, Phase) error
+	Check           func(context.Context, tuning.Plan) (Health, error)
+	restoredControl func(context.Context, []Entry) (ocserv.Control, error)
 }
 
 type Options struct {
 	Verify                                                            func(context.Context) error
+	RequestID, ApprovalDigest, ReloadVia                              string
 	Authorized, AllowRestart, AutoConfirm, Temporary, AlternateAccess bool
 	Timeout, Verification                                             time.Duration
 }
@@ -53,6 +56,11 @@ func (s *Store) arm(ctx context.Context, id ID, next State, delay time.Duration)
 		return e
 	}
 	_, e = s.Transition(id, Event{To: next, Expected: r.Generation, Generation: gen, Deadline: deadline}, -1)
+	// Rename may already have published gen. Keep both timers until the
+	// durable state tells the timeout handler which one owns rollback.
+	if errors.Is(e, ErrUncertain) {
+		return e
+	}
 	if e != nil {
 		return errors.Join(e, s.Runtime.Disarm(context.WithoutCancel(ctx), string(id), gen))
 	}
@@ -70,7 +78,7 @@ func (s *Store) Extend(ctx context.Context, id ID, extra time.Duration) error {
 		if e != nil {
 			return e
 		}
-		if r.State != AwaitingConfirm || extra <= 0 || extra > 24*time.Hour {
+		if r.RequestID != "" || r.State != AwaitingConfirm || extra <= 0 || extra > 24*time.Hour {
 			return ErrBusy
 		}
 		if r.Deadline <= monotonic() || r.Boot != boot() {
@@ -79,7 +87,7 @@ func (s *Store) Extend(ctx context.Context, id ID, extra time.Duration) error {
 		return s.arm(ctx, id, AwaitingConfirm, r.Deadline-monotonic()+extra)
 	})
 	if errors.Is(err, ErrExpired) {
-		return errors.Join(err, s.Recover(context.WithoutCancel(ctx), id))
+		return errors.Join(err, s.recover(context.WithoutCancel(ctx), id, 0, "", false, false))
 	}
 	return err
 }
@@ -95,7 +103,7 @@ func (s *Store) live(id ID, want State) error {
 	return nil
 }
 
-func (s *Store) step(ctx context.Context, id ID, op tuning.Operation, persistent bool, intent tuning.Intent) error {
+func (s *Store) step(ctx context.Context, id ID, op tuning.Operation, persistent bool, reload string) error {
 	state, phase := Applying, Trial
 	if persistent {
 		state, phase = Committing, Persist
@@ -109,6 +117,7 @@ func (s *Store) step(ctx context.Context, id ID, op tuning.Operation, persistent
 	}
 	en.Operation = op
 	en.Persistent = persistent
+	en.ReloadVia = reload
 	if en.Image != nil {
 		if e = s.captureImage(id, en); e != nil {
 			return e
@@ -147,6 +156,27 @@ func validTarget(sp tuning.Spec, op tuning.Operation) bool {
 	return sp.Valid(op.Target) || op.Restore != "" && op.Key == "dpd" && op.Target == "0"
 }
 func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error) {
+	if o.RequestID != "" {
+		if !ValidApproval(o.ApprovalDigest) {
+			return "", ErrAuthorization
+		}
+		prior, err := s.FindRequest(o.RequestID, o.ApprovalDigest)
+		if err != nil || prior.ID != "" {
+			return prior.ID, err
+		}
+	}
+	if o.ApprovalDigest != "" && !p.Approved(o.ReloadVia, o.ApprovalDigest) {
+		return "", ErrDrift
+	}
+	if o.RequestID != "" || o.ApprovalDigest != "" || o.ReloadVia != "" {
+		if o.RequestID == "" || o.ReloadVia != "occtl" || o.Temporary || o.AutoConfirm || o.AllowRestart || !o.AlternateAccess || o.Timeout != 120*time.Second {
+			return "", ErrAuthorization
+		}
+		allowedModule := p.Intent.Module == "ocserv" || p.Intent.Module == "transport" && p.Intent.Dedicated
+		if !allowedModule || !p.Intent.ApplyRecommended || len(p.Intent.Set) != 0 {
+			return "", ErrAuthorization
+		}
+	}
 	if len(p.Operations) == 0 {
 		return "", nil
 	}
@@ -167,6 +197,14 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 	}
 	for _, op := range p.Operations {
 		sp, ok := tuning.Lookup(op.Key)
+		if o.RequestID != "" {
+			if sp.Module != p.Intent.Module || sp.Explicit || op.Restore != "" || op.Kind == "ocserv" && op.Scope.Service != "ocserv.service" {
+				return "", ErrAuthorization
+			}
+			if op.Control == nil || op.Kind == "ocserv" && op.Control.Config != op.Scope.Config || op.Kind == "sysctl" && op.BootBefore == nil {
+				return "", ErrIntegrity
+			}
+		}
 		if !ok || sp.Kind != op.Kind || !validTarget(sp, op) || op.Activation != sp.Activation || op.Risk != sp.Risk {
 			return "", ErrIntegrity
 		}
@@ -197,11 +235,12 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 	if o.Temporary {
 		kind = "trial"
 	}
-	id, e := s.Claim(kind)
-	if e != nil {
-		return "", e
+	id, executor, e := s.claim(kind, o)
+	if e != nil || executor == nil {
+		return id, e
 	}
-	e = s.exclusive(id, func() error {
+	e = func() error {
+		defer executor.Close()
 		if _, e := s.Transition(id, Event{To: Preparing}, -1); e != nil {
 			return e
 		}
@@ -218,7 +257,7 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 			return e
 		}
 		for _, op := range p.Operations {
-			if e := s.step(ctx, id, op, false, p.Intent); e != nil {
+			if e := s.step(ctx, id, op, false, o.ReloadVia); e != nil {
 				return e
 			}
 		}
@@ -243,7 +282,7 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 			}
 		}
 		return s.arm(ctx, id, AwaitingConfirm, o.Timeout)
-	})
+	}()
 	if e != nil {
 		return id, s.abort(ctx, id, e)
 	}
@@ -255,7 +294,7 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 
 func (s *Store) abort(ctx context.Context, id ID, cause error) error {
 	r, readErr := s.Status(id)
-	if e := s.Recover(context.WithoutCancel(ctx), id); e != nil {
+	if e := s.recover(context.WithoutCancel(ctx), id, 0, "", false, false); e != nil {
 		return errors.Join(ErrPartial, cause, e)
 	}
 	if readErr == nil && r.Generation == 0 {
@@ -265,6 +304,10 @@ func (s *Store) abort(ctx context.Context, id ID, cause error) error {
 }
 
 func (s *Store) Confirm(ctx context.Context, id ID) error {
+	return s.ConfirmRequest(ctx, id, "")
+}
+
+func (s *Store) ConfirmRequest(ctx context.Context, id ID, request string) error {
 	if s.Runtime == nil {
 		return ErrAuthorization
 	}
@@ -273,6 +316,11 @@ func (s *Store) Confirm(ctx context.Context, id ID) error {
 		r, e := s.Status(id)
 		if e != nil {
 			return e
+		}
+		if request != "" {
+			if err := r.authorize(request); err != nil {
+				return err
+			}
 		}
 		if r.State != AwaitingConfirm || r.Temporary {
 			return ErrBusy
@@ -294,7 +342,7 @@ func (s *Store) Confirm(ctx context.Context, id ID) error {
 			if en.Stage != "verified" {
 				continue
 			}
-			if en.Persistent || verified >= len(p.Operations) || !reflect.DeepEqual(en.Operation, p.Operations[verified]) {
+			if en.Persistent || en.ReloadVia != r.ReloadVia || verified >= len(p.Operations) || !reflect.DeepEqual(en.Operation, p.Operations[verified]) {
 				return ErrIntegrity
 			}
 			if e = s.Runtime.Execute(ctx, en, Verify); e != nil {
@@ -306,7 +354,7 @@ func (s *Store) Confirm(ctx context.Context, id ID) error {
 			return ErrIntegrity
 		}
 		for _, op := range p.Operations {
-			if e = s.step(ctx, id, op, true, p.Intent); e != nil {
+			if e = s.step(ctx, id, op, true, r.ReloadVia); e != nil {
 				return e
 			}
 		}

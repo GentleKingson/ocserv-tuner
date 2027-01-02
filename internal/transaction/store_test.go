@@ -61,8 +61,9 @@ func TestLegacyPersistedFields(t *testing.T) {
 		Operations: []tuning.Operation{{
 			Kind: "qdisc", Key: "qdisc", Before: "fq_codel", Target: "fq maxrate 1000000", FlowLimit: 256,
 		}},
+		// Produced by v0.2.2 before managed operation fields existed.
+		Digest: "8a2d49e56f0cb7857a1185fe2d133489ef536a797d76c8f3bfc6deb6a4b5aa1b",
 	}
-	p.Digest = p.Hash()
 	id, e := s.Claim("apply")
 	if e != nil {
 		t.Fatal(e)

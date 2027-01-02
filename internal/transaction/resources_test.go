@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/network"
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
@@ -51,6 +52,618 @@ func TestSysctlRecoveryNamespace(t *testing.T) {
 	}
 	if v, err := readValue(a.kernel(op.Key)); err != nil || v != "0" {
 		t.Fatal(v, err)
+	}
+}
+
+func TestSysctlBootRecovery(t *testing.T) {
+	for _, scenario := range []string{"runtime-only", "prepared", "persisted", "unknown", "mismatch", "conflict", "truncated"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			s := testStore(t)
+			a := Adapter{Root: t.TempDir()}
+			s.Runtime = fakeRuntime("")
+			s.Runtime.Prepare, s.Runtime.Execute = a.Prepare, a.Execute
+			p := trialPlan()
+			op := tuning.Operation{Kind: "sysctl", Key: "net.core.rmem_max", Before: "4096", Target: "16384", Risk: "high", Activation: "runtime", Scope: sysctlScope(t, a.Root, "net:[8]")}
+			p.Operations[0] = op
+			p.Digest = p.Hash()
+			path := filepath.Join(a.Root, "etc/sysctl.d", network.Managed)
+			fixtureFile(t, a.kernel(op.Key), op.Before)
+			old := "# managed by ocserv-tuner\n"
+			if scenario != "runtime-only" && scenario != "unknown" {
+				old += op.Key + " = 8192\n"
+			}
+			fixtureFile(t, path, old)
+			id, err := s.Apply(ctx, p, Options{Authorized: true, AlternateAccess: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario != "runtime-only" {
+				if err := s.arm(ctx, id, Committing, time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				en, err := a.Prepare(ctx, op, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				en.Stage = "prepared"
+				if err := s.Record(id, en); err != nil {
+					t.Fatal(err)
+				}
+				if scenario != "prepared" {
+					if err := a.Execute(ctx, en, Persist); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if scenario == "truncated" {
+					if err := os.Remove(filepath.Join(s.dir(id), "journal", "00000004.json")); err != nil {
+						t.Fatal(err)
+					}
+					old = string(en.Next)
+				}
+			}
+			if scenario == "conflict" {
+				old = "manual edit\n"
+				fixtureFile(t, path, old)
+			}
+			kernel := "8192"
+			if scenario == "mismatch" || scenario == "runtime-only" {
+				kernel = op.Target
+			}
+			fixtureFile(t, a.kernel(op.Key), kernel)
+			r, err := s.Status(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Boot = "previous-boot"
+			if err := s.put(r); err != nil {
+				t.Fatal(err)
+			}
+			err = s.Recover(ctx, id)
+			got, readErr := s.Status(id)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			switch scenario {
+			case "runtime-only", "prepared", "persisted":
+				if err != nil || got.State != RolledBack {
+					t.Fatal(got, err)
+				}
+			default:
+				if !errors.Is(err, ErrPartial) || !strings.Contains(err.Error(), op.Key) || got.State != RecoveryRequired {
+					t.Fatal(got, err)
+				}
+			}
+			for file, want := range map[string]string{path: old, a.kernel(op.Key): kernel} {
+				if b, err := os.ReadFile(file); err != nil || string(b) != want {
+					t.Fatal(file, string(b), err)
+				}
+			}
+		})
+	}
+}
+
+type controlFixture struct {
+	pid, socket                    int
+	config                         string
+	reloads, legacy, checks        int
+	failReload, switchBeforeReload bool
+	stopState                      string
+	invalidConfig                  bool
+}
+
+func managedAdapter(t *testing.T, s *Store) (Adapter, *controlFixture) {
+	t.Helper()
+	c := &controlFixture{pid: 123, socket: 123, config: "/ocserv.conf"}
+	a := Adapter{Root: t.TempDir(), Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch name + " " + strings.Join(args, " ") {
+		case "systemctl show -p LoadState,ActiveState,SubState,MainPID,ControlPID -- ocserv.service":
+			if c.stopState == "" {
+				return nil, errors.New("unit state unavailable")
+			}
+			return []byte(c.stopState), nil
+		case "systemctl show -p LoadState,ActiveState,MainPID,ExecStart,EnvironmentFiles -- ocserv.service":
+			return fmt.Appendf(nil, "LoadState=loaded\nActiveState=active\nMainPID=%d\nExecStart={ path=/usr/sbin/ocserv ; argv[]=/usr/sbin/ocserv --config %s ; }", c.pid, c.config), nil
+		case "occtl --json show status":
+			return fmt.Appendf(nil, `{"Server PID":%d}`, c.socket), nil
+		case "occtl reload":
+			c.reloads++
+			if c.failReload && c.reloads == 1 {
+				return nil, errors.New("reload failed")
+			}
+		case "systemctl reload ocserv.service":
+			c.legacy++
+		default:
+			if name != "ocserv" || args[0] != "--test-config" {
+				t.Fatal(name, args)
+			}
+			if c.invalidConfig {
+				return nil, errors.New("invalid configuration")
+			}
+			c.checks++
+			if c.switchBeforeReload && c.checks == 2 {
+				c.pid, c.socket, c.config = 321, 321, "/other.conf"
+			}
+		}
+		return nil, nil
+	}}
+	for _, pid := range []string{"123", "321"} {
+		proc := filepath.Join(a.Root, "proc", pid)
+		fixtureFile(t, filepath.Join(proc, "comm"), "ocserv-main\n")
+		fixtureFile(t, filepath.Join(proc, "stat"), pid+" (ocserv-main) S "+strings.Repeat("0 ", 18)+"456")
+		fixtureFile(t, filepath.Join(proc, "cmdline"), "ocserv\x00\x00")
+		if err := os.Symlink("/usr/sbin/ocserv", filepath.Join(proc, "exe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixtureFile(t, filepath.Join(a.Root, c.config), "dpd = 90\n")
+	fixtureFile(t, filepath.Join(a.Root, "other.conf"), "dpd = 75\n")
+	fake := fakeRuntime("")
+	s.Runtime = a.Runtime()
+	s.Runtime.Arm, s.Runtime.Disarm, s.Runtime.Check = fake.Arm, fake.Disarm, fake.Check
+	return a, c
+}
+
+func TestManagedControlDrift(t *testing.T) {
+	for _, scenario := range []string{"before-write", "before-reload", "pid", "reused-pid", "config", "replacement", "stopped", "undo"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			s := testStore(t)
+			a, c := managedAdapter(t, s)
+			p, o := managedPlan()
+			p, err := a.BindManaged(ctx, p, c.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			o.ApprovalDigest = p.ApprovalDigest("occtl")
+			wantReloads := 1
+			if scenario == "before-write" {
+				c.pid, c.socket = 321, 321
+				fresh, err := a.BindManaged(ctx, p, c.config)
+				if err != nil || fresh.Approved("occtl", o.ApprovalDigest) {
+					t.Fatal("replacement accepted", err)
+				}
+				if id, err := s.Apply(ctx, fresh, o); id != "" || !errors.Is(err, ErrDrift) {
+					t.Fatal(id, err)
+				}
+			}
+			c.switchBeforeReload = scenario == "before-reload"
+			id, err := s.Apply(ctx, p, o)
+			if scenario == "before-write" || scenario == "before-reload" {
+				wantReloads = 0
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch scenario {
+				case "pid":
+					c.pid, c.socket = 321, 321
+				case "reused-pid":
+					fixtureFile(t, filepath.Join(a.Root, "proc/123/stat"), "123 (ocserv-main) S "+strings.Repeat("0 ", 18)+"987")
+				case "config":
+					c.config = "/other.conf"
+				case "stopped":
+					c.pid = 0
+				default:
+					c.pid, c.socket, c.config = 321, 321, "/other.conf"
+				}
+				if scenario == "undo" {
+					err = s.RecoverRequest(ctx, id, requestID, false)
+				} else {
+					err = s.ConfirmRequest(ctx, id, requestID)
+				}
+			}
+			if !errors.Is(err, ErrPartial) || c.reloads != wantReloads || c.legacy != 0 {
+				t.Fatal(c, err)
+			}
+			checkReceipt(t, s, id, RecoveryRequired)
+			for file, want := range map[string]string{"ocserv.conf": "dpd = 90\n", "other.conf": "dpd = 75\n"} {
+				if b, err := os.ReadFile(filepath.Join(a.Root, file)); err != nil || string(b) != want {
+					t.Fatal(file, string(b), err)
+				}
+			}
+		})
+	}
+}
+
+func TestManagedLocalRecovery(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t)
+	a, c := managedAdapter(t, s)
+	p, o := managedPlan()
+	p, err := a.BindManaged(ctx, p, c.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.ApprovalDigest = p.ApprovalDigest("occtl")
+	id, err := s.Apply(ctx, p, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const unit = "ocserv.service"
+	const stopped = "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\n"
+	c.pid, c.socket = 0, 0
+	if err := s.ConfirmRequest(ctx, id, requestID); !errors.Is(err, ErrPartial) {
+		t.Fatal(err)
+	}
+	path := filepath.Join(a.Root, c.config)
+	if b, err := os.ReadFile(path); err != nil || string(b) != "dpd = 90\n" {
+		t.Fatal(string(b), err)
+	}
+	blocked := func(reason string) {
+		t.Helper()
+		if err := s.Recover(ctx, id); !errors.Is(err, ErrPartial) || !errors.Is(s.StartupCheck(unit), ErrPartial) {
+			t.Fatal(reason, err)
+		}
+		checkReceipt(t, s, id, RecoveryRequired)
+	}
+	c.stopState = stopped
+	unix := filepath.Join(a.Root, "proc/net/unix")
+	fixtureFile(t, unix, "Num RefCount Protocol Flags Type St Inode Path\n")
+	run := s.Runtime.Execute
+	s.Runtime.Execute = func(ctx context.Context, en Entry, phase Phase) error {
+		if !errors.Is(s.StartupCheck(unit), ErrPartial) {
+			t.Fatal("retry released guard before validating the file")
+		}
+		return run(ctx, en, phase)
+	}
+	blocked("original process alive")
+	if err := os.RemoveAll(filepath.Join(a.Root, "proc/123")); err != nil {
+		t.Fatal(err)
+	}
+	blocked("replacement still running")
+	if err := os.Rename(filepath.Join(a.Root, "proc/321"), filepath.Join(a.Root, "next")); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"", "MainPID=0", strings.Replace(stopped, "inactive", "activating", 1), strings.Replace(stopped, "ControlPID=0", "ControlPID=77", 1)} {
+		c.stopState = state
+		blocked("not proven stopped: " + state)
+	}
+	c.stopState = stopped
+	fixtureFile(t, unix, "Num RefCount Protocol Flags Type St Inode Path\n00: 01 0 0 1 01 42 /var/run/occtl.socket\n")
+	blocked("control socket still present")
+	fixtureFile(t, unix, "Num RefCount Protocol Flags Type St Inode Path\n")
+	c.invalidConfig = true
+	blocked("config test failed")
+	c.invalidConfig = false
+	fixtureFile(t, path, "dpd = 75\n")
+	blocked("conflicting value")
+	fixtureFile(t, path, "dpd = 90\n")
+	if err := s.Timeout(ctx, id, 4); err != nil || !errors.Is(s.StartupCheck(unit), ErrPartial) {
+		t.Fatal("timer released startup guard", err)
+	}
+	if err := s.RecoverRequest(ctx, id, requestID, false); !errors.Is(err, ErrBusy) {
+		t.Fatal("managed repair accepted", err)
+	}
+	if err := s.Recover(ctx, id); !errors.Is(err, ErrPartial) {
+		t.Fatal("reported success while offline", err)
+	}
+	if err := s.StartupCheck(unit); err != nil {
+		t.Fatal("restored configuration still blocked", err)
+	}
+	checkReceipt(t, s, id, RecoveryRequired)
+	if err := os.Rename(filepath.Join(a.Root, "next"), filepath.Join(a.Root, "proc/321")); err != nil {
+		t.Fatal(err)
+	}
+	c.pid, c.socket, c.config = 321, 321, "/other.conf"
+	if err := s.Recover(ctx, id); !errors.Is(err, ErrPartial) {
+		t.Fatal("accepted different configuration", err)
+	}
+	c.config = "/ocserv.conf"
+	fixtureFile(t, path, "dpd = 30\n")
+	if err := s.Recover(ctx, id); !errors.Is(err, ErrPartial) {
+		t.Fatal("ignored edited configuration", err)
+	}
+	fixtureFile(t, path, "dpd = 90\n")
+	check := s.Runtime.Check
+	s.Runtime.Check = func(context.Context, tuning.Plan) (Health, error) { return Health{}, nil }
+	if err := s.Recover(ctx, id); !errors.Is(err, ErrPartial) {
+		t.Fatal("ignored failed health check", err)
+	}
+	checkReceipt(t, s, id, RecoveryRequired)
+	s.Runtime.Check = check
+	if err := s.Recover(ctx, id); err != nil || c.reloads != 1 || c.legacy != 0 {
+		t.Fatal(err, c)
+	}
+	checkReceipt(t, s, id, RolledBack)
+}
+
+func TestManagedTransportLocalRecovery(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t)
+	a, c := managedAdapter(t, s)
+	p, o := managedPlan()
+	p.Intent.Module, p.Intent.Dedicated = "transport", true
+	op := tuning.Operation{Kind: "sysctl", Key: "net.core.rmem_max", Before: "4096", Target: "16384", Risk: "high", Activation: "runtime", Scope: sysctlScope(t, a.Root, "net:[8]")}
+	p.Operations = []tuning.Operation{op}
+	fixtureFile(t, a.kernel(op.Key), op.Before)
+	fixtureFile(t, filepath.Join(a.Root, "etc/sysctl.d", network.Managed), "# managed by ocserv-tuner\n")
+	p, err := a.BindManaged(ctx, p, c.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.ApprovalDigest = p.ApprovalDigest("occtl")
+	s.Runtime.Check = func(ctx context.Context, plan tuning.Plan) (Health, error) {
+		return Health{Checks: map[string]bool{"service": true}}, a.checkControl(ctx, plan.Operations[0])
+	}
+	id, err := s.Apply(ctx, p, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.pid, c.socket = 321, 321
+	if err := s.ConfirmRequest(ctx, id, requestID); !errors.Is(err, ErrPartial) {
+		t.Fatal(err)
+	}
+	if got, err := readValue(a.kernel(op.Key)); err != nil || got != "4096" {
+		t.Fatal(got, err)
+	}
+	fixtureFile(t, a.kernel(op.Key), "8192")
+	if err := s.Recover(ctx, id); !errors.Is(err, ErrPartial) {
+		t.Fatal("ignored kernel drift", err)
+	}
+	fixtureFile(t, a.kernel(op.Key), "4096")
+	c.socket = 0
+	if err := s.Recover(ctx, id); !errors.Is(err, ErrPartial) {
+		t.Fatal("unverified socket", err)
+	}
+	c.socket = 321
+	if err := s.Recover(ctx, id); err != nil || c.reloads != 0 {
+		t.Fatal(err, c)
+	}
+	checkReceipt(t, s, id, RolledBack)
+}
+
+func TestManagedBootDefinition(t *testing.T) {
+	const header = "# managed by ocserv-tuner\n"
+	const original = header + "net.core.rmem_max = 8192\n"
+	const changed = header + "net.core.rmem_max = 12288\n"
+	for _, scenario := range []string{"value", "absent", "source", "added", "after-prepare", "during-trial", "other-key"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			s := testStore(t)
+			a, c := managedAdapter(t, s)
+			p, o := managedPlan()
+			p.Intent.Module, p.Intent.Dedicated = "transport", true
+			op := tuning.Operation{Kind: "sysctl", Key: "net.core.rmem_max", Before: "4096", Target: "16384", Risk: "high", Activation: "runtime", Scope: sysctlScope(t, a.Root, "net:[8]")}
+			p.Operations = []tuning.Operation{op}
+			path := filepath.Join(a.Root, "etc/sysctl.d", network.Managed)
+			kernel := a.kernel(op.Key)
+			fixtureFile(t, kernel, op.Before)
+			fixtureFile(t, path, original)
+			if scenario == "added" {
+				fixtureFile(t, path, header)
+			}
+			p, err := a.BindManaged(ctx, p, c.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			o.ApprovalDigest = p.ApprovalDigest("occtl")
+			wantFile, wantKernel := changed, op.Before
+			switch scenario {
+			case "after-prepare":
+				en, err := a.Prepare(ctx, p.Operations[0], false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fixtureFile(t, path, changed)
+				en.ReloadVia = "occtl"
+				if err := a.Execute(ctx, en, Trial); !errors.Is(err, ErrDrift) {
+					t.Fatal(err)
+				}
+			case "during-trial", "other-key":
+				id, err := s.Apply(ctx, p, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "other-key" {
+					const other = "net.core.wmem_max = 9999\n"
+					fixtureFile(t, path, original+other)
+					fresh, err := a.BindManaged(ctx, p, c.config)
+					if err != nil || !fresh.Approved("occtl", o.ApprovalDigest) {
+						t.Fatal("unrelated key invalidated approval", err)
+					}
+					if err := s.ConfirmRequest(ctx, id, requestID); err != nil {
+						t.Fatal(err)
+					}
+					wantFile, wantKernel = header+"net.core.rmem_max = 16384\n"+other, "16384\n"
+					checkReceipt(t, s, id, Committed)
+				} else {
+					fixtureFile(t, path, changed)
+					if err := s.ConfirmRequest(ctx, id, requestID); !errors.Is(err, ErrDrift) {
+						t.Fatal(err)
+					}
+					wantKernel = "4096\n"
+					checkReceipt(t, s, id, RolledBack)
+				}
+			default:
+				if scenario == "absent" || scenario == "source" {
+					wantFile = header
+				}
+				if scenario == "source" {
+					fixtureFile(t, filepath.Join(a.Root, "etc/sysctl.d/50-other.conf"), "net.core.rmem_max = 8192\n")
+				}
+				fixtureFile(t, path, wantFile)
+				fresh, err := a.BindManaged(ctx, p, c.config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if id, err := s.Apply(ctx, fresh, o); id != "" || !errors.Is(err, ErrDrift) {
+					t.Fatal(id, err)
+				}
+				if rows, err := s.History(); err != nil || len(rows) != 0 {
+					t.Fatal(rows, err)
+				}
+				if _, err := s.Apply(ctx, p, o); !errors.Is(err, ErrDrift) {
+					t.Fatal("executed stale plan", err)
+				}
+			}
+			for file, want := range map[string]string{path: wantFile, kernel: wantKernel} {
+				if got, err := os.ReadFile(file); err != nil || string(got) != want {
+					t.Fatal(file, string(got), err)
+				}
+			}
+		})
+	}
+}
+
+func TestManagedTransportRecovery(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t)
+	a, _ := managedAdapter(t, s)
+	p, o := managedPlan()
+	p.Intent.Module, p.Intent.Dedicated = "transport", true
+	scope := sysctlScope(t, a.Root, "net:[8]")
+	p.Operations = []tuning.Operation{
+		{Kind: "sysctl", Key: "net.core.rmem_max", Before: "4096", Target: "16384", Risk: "high", Activation: "runtime", Scope: scope},
+		{Kind: "sysctl", Key: "net.core.wmem_max", Before: "8192", Target: "32768", Risk: "high", Activation: "runtime", Scope: scope},
+	}
+	path := filepath.Join(a.Root, "etc/sysctl.d", network.Managed)
+	original := "# managed by ocserv-tuner\nnet.core.rmem_max = 6000\nnet.core.wmem_max = 9000\n"
+	fixtureFile(t, path, original)
+	for _, op := range p.Operations {
+		fixtureFile(t, a.kernel(op.Key), op.Before)
+	}
+	p, err := a.BindManaged(ctx, p, "/ocserv.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.ApprovalDigest = p.ApprovalDigest("occtl")
+	id, err := s.Apply(ctx, p, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.arm(ctx, id, Committing, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range p.Operations {
+		if err := s.step(ctx, id, op, true, o.ReloadVia); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both keys share one file. The reboot loaded only the second new value.
+	r, err := s.Status(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Boot = "previous-boot"
+	if err := s.put(r); err != nil {
+		t.Fatal(err)
+	}
+	fixtureFile(t, a.kernel("net.core.rmem_max"), "6000")
+	if err := s.Recover(ctx, id); !errors.Is(err, ErrPartial) || !strings.Contains(err.Error(), "net.core.wmem_max") {
+		t.Fatal(err)
+	}
+	checkReceipt(t, s, id, RecoveryRequired)
+	for file, want := range map[string]string{path: original, a.kernel("net.core.rmem_max"): "6000", a.kernel("net.core.wmem_max"): "32768\n"} {
+		if got, err := os.ReadFile(file); err != nil || string(got) != want {
+			t.Fatal(file, string(got), err)
+		}
+	}
+	fixtureFile(t, a.kernel("net.core.wmem_max"), "9000")
+	if err := s.Recover(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	checkReceipt(t, s, id, RolledBack)
+}
+
+func TestManagedReload(t *testing.T) {
+	for _, scenario := range []string{"manual", "timer", "failed", "wrong-socket", "boot", "legacy", "confirm"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			s := testStore(t)
+			a, c := managedAdapter(t, s)
+			p, o := managedPlan()
+			if scenario == "legacy" {
+				o = Options{Authorized: true, AlternateAccess: true}
+				p.Operations[0].Control = nil
+				p.Digest = p.Hash()
+			} else {
+				var err error
+				p, err = a.BindManaged(ctx, p, c.config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o.ApprovalDigest = p.ApprovalDigest("occtl")
+			}
+			c.failReload = scenario == "failed"
+			if scenario == "wrong-socket" {
+				c.socket = 321
+			}
+			path := filepath.Join(a.Root, "ocserv.conf")
+			id, err := s.Apply(ctx, p, o)
+			if scenario == "failed" {
+				if !errors.Is(err, ErrReverted) {
+					t.Fatal(err)
+				}
+			} else if scenario == "wrong-socket" {
+				if err == nil || c.reloads != 0 || c.legacy != 0 {
+					t.Fatal(err, c)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := s.Status(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch scenario {
+				case "confirm":
+					if err := s.ConfirmRequest(ctx, id, requestID); err != nil {
+						t.Fatal(err)
+					}
+					checkReceipt(t, s, id, Committed)
+					if b, err := os.ReadFile(path); err != nil || string(b) != "dpd = 30\n" || c.reloads != 1 || c.legacy != 0 {
+						t.Fatal(string(b), c, err)
+					}
+					return
+				case "timer":
+					r.Deadline = 1
+					if err := s.put(r); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.ConfirmRequest(ctx, id, requestID); !errors.Is(err, ErrExpired) {
+						t.Fatal(err)
+					}
+					if err := s.RecoverRequest(ctx, id, requestID, false); !errors.Is(err, ErrExpired) {
+						t.Fatal(err)
+					}
+					err = s.Timeout(ctx, id, r.Generation)
+				case "boot":
+					c.pid, c.socket = 0, 0
+					r.Boot = "previous-boot"
+					if err := s.put(r); err != nil {
+						t.Fatal(err)
+					}
+					err = s.Recover(ctx, id)
+				default:
+					err = s.Recover(ctx, id)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if b, err := os.ReadFile(path); err != nil || string(b) != "dpd = 90\n" {
+				t.Fatal(string(b), err)
+			}
+			if scenario == "legacy" {
+				if c.legacy != 2 || c.reloads != 0 {
+					t.Fatal(c)
+				}
+				return
+			}
+			if scenario == "wrong-socket" {
+				return
+			}
+			want := 2
+			if scenario == "boot" {
+				want = 1
+			}
+			if c.checks != 4 || c.legacy != 0 || c.reloads != want {
+				t.Fatal(c)
+			}
+			checkReceipt(t, s, id, RolledBack)
+		})
 	}
 }
 

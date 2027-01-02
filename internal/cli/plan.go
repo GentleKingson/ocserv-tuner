@@ -25,7 +25,7 @@ type planFlags struct {
 	rtt                                               time.Duration
 	set                                               map[string]string
 	exclude                                           []string
-	dry, recommended, dedicated                       bool
+	dry, recommended, dedicated, managed              bool
 }
 
 func (p *planFlags) bind(fs *flag.FlagSet) {
@@ -175,6 +175,11 @@ func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent)
 		return tuning.Plan{}, e
 	}
 	s := env.Data.(report.Result).Snapshot
+	if p.managed {
+		if s.BootID == "" || len(s.Instances) != 1 || !s.Instances[0].Active || s.Instances[0].Service != "ocserv.service" || len(s.Instances[0].Candidates) != 1 || !s.Instances[0].Checks["config"].Value {
+			return tuning.Plan{}, fmt.Errorf("managed apply requires one active ocserv.service with an unambiguous configuration")
+		}
+	}
 	if u.VPNUser != "" {
 		if o.Replay != "" || len(s.Instances) != 1 {
 			return tuning.Plan{}, fmt.Errorf("select one live ocserv service for no-udp")
@@ -208,7 +213,11 @@ func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent)
 			}
 		}
 	}
-	return tuning.Build(s, diagnose.Evaluate(s), u)
+	plan, err := tuning.Build(s, diagnose.Evaluate(s), u)
+	if err != nil || !p.managed {
+		return plan, err
+	}
+	return (transaction.Adapter{Root: "/", Run: system.Exec}).BindManaged(ctx, plan, s.Instances[0].Config)
 }
 
 func printPlan(w io.Writer, p tuning.Plan, zh bool) error {

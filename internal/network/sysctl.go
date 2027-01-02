@@ -13,7 +13,12 @@ import (
 
 const Managed = "90-ocserv-tuner.conf"
 
-type Definition struct{ Path, Value, Source string }
+type Definition struct {
+	Path     string `json:"path"`
+	Value    string `json:"value"`
+	Source   string `json:"source"` // Empty only when the key has no boot definition.
+	Resolved string `json:"resolved,omitempty"`
+}
 
 func ResolveSysctl(root, key string) (Definition, error) {
 	d := Definition{Path: filepath.Join(root, "etc/sysctl.d", Managed)}
@@ -94,6 +99,7 @@ func ResolveSysctl(root, key string) (Definition, error) {
 			}
 			d.Value = strings.Join(strings.Fields(v), " ")
 			d.Source = path
+			d.Resolved = target
 		}
 	}
 	return d, nil

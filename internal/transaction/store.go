@@ -27,9 +27,10 @@ func validID(id ID) bool {
 }
 
 type Store struct {
-	Runtime  *Runtime
-	Root     string
-	lockPath string
+	Runtime      *Runtime
+	Root         string
+	lockPath     string
+	syncStateDir func(string) error
 }
 
 func mkdir(dir string) error {
@@ -76,7 +77,7 @@ func Open(root string) (*Store, error) {
 			return nil, e
 		}
 	}
-	return &Store{Root: root, lockPath: filepath.Join(lock, "tuner.lock")}, nil
+	return &Store{Root: root, lockPath: filepath.Join(lock, "tuner.lock"), syncStateDir: syncDir}, nil
 }
 
 type diskRecord struct {
@@ -86,6 +87,10 @@ type diskRecord struct {
 }
 
 func save(path string, item any) error {
+	return saveSynced(path, item, syncDir)
+}
+
+func saveSynced(path string, item any, syncParent func(string) error) error {
 	raw, e := json.Marshal(item)
 	if e != nil {
 		return e
@@ -101,7 +106,7 @@ func save(path string, item any) error {
 	if old.Exists && (old.Path != path || old.Mode.Perm() != 0600) {
 		return fmt.Errorf("unsafe state path %s", path)
 	}
-	return Replace(path, old, b)
+	return replace(path, old, b, writeAll, syncParent)
 }
 
 var ErrIntegrity = errors.New("invalid state checksum or schema")

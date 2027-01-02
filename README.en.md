@@ -89,6 +89,7 @@ To undo at any time during the window, run `sudo ocserv-tuner rollback`. If your
 
 - [Tuning Guide](docs/tuning.md) (zh-CN): modes, managed parameters, memory budgets, per-user `no-udp` + BBR, and offline replay.
 - [Recovery](docs/recovery.md) (zh-CN): systemd recovery units, transaction lifecycle, troubleshooting, and exit codes.
+- [Managed transactions](docs/managed.md) (zh-CN): v0.3.0 candidate CLI for approval digests, request UUIDs, recovery and redacted receipts. Installation grants no remote write access.
 - [Maintaining](MAINTAINING.md) (zh-CN): building from source, checks, packaging, and release steps.
 
 ## Build from Source

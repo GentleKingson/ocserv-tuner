@@ -31,6 +31,26 @@ make dist VERSION=v0.2.1
 
 产物输出在 `dist/` 目录，包括两个 `.tar.gz` 归档和 `SHA256SUMS`。
 
+## v0.3.0 受管事务故障验收
+
+先跑定向回归，再用当前原生架构的候选二进制实连。以下实连命令仅用于具备 `/dev/net/tun`、私有挂载和网络命名空间的隔离 Linux Runner，依赖见 [Acceptance](.github/workflows/acceptance.yml)。不要单独运行 `managed.sh`。
+
+```sh
+go test -race -count=1 -timeout 120s -run 'Approval|Managed|SysctlBootRecovery|Replay' ./internal/tuning ./internal/transaction ./internal/cli
+make build VERSION=v0.3.0
+sudo -n timeout 180 unshare -mnpf --kill-child --mount-proc bash tests/acceptance/vpn.sh "$(readlink /proc/self/ns/net)"
+make dist VERSION=v0.3.0
+```
+
+- `TestManagedCrash` 在首次落盘、准备中、计时器已建立但代次未写、首次资源写入、等待确认和已提交但回执发布失败处结束子进程。按原 UUID 对照事务数量、资源、快照保护与回执，再推进历史清理时间。`TestManagedUnarmedEvidence` 验证活跃锁和矛盾日志阻止清理。
+- `TestManagedUncertainTimer` 在第 2、3、4 代 `state.json` 替换后连续两次注入目录 `fsync` 错误，验证保留下来的定时器可恢复原值。`TestManagedTerminalCrash` 在提交或回滚终态同步到盘后立即退出，重开事务库分别验证启动补发、超时和人工恢复能补齐历史、解除保护，裁剪后不再生成历史。
+- `TestManagedControlDrift` 验证 PID 变更与复用、服务失效、切换配置和重载前换进程。`TestManagedBootDefinition` 分别更改目标键的启动值、来源、存在性和无关键，核对审批、运行值及落盘内容。
+- `TestManagedLocalRecovery` 和 `TestManagedTransportLocalRecovery` 覆盖服务换进程后的本机恢复，验证停服证据不足、配置冲突或检查失败时不能放行，健康检查失败时不能结束事务。`managed.sh` 在同次启动中停止替换实例、检查启动保护、恢复原配置服务，再核对最终回执和 DTLS 重连。
+- `TestSysctlBootRecovery` 和 `TestManagedTransportRecovery` 用临时文件和不同启动 ID 模拟重启，核对运行值、共享配置文件、仅有 `prepared` 的写入、冲突、残缺日志及人工修复后的回执。`TestManagedReload` 覆盖手动和到期撤销、错套接字、重载失败、启动恢复和旧日志。
+- `vpn.sh` 调用 [managed.sh](tests/acceptance/managed.sh)，用真实 ocserv、occtl 和 OpenConnect 核对审批后动作变空零写入、试用与撤销、DTLS/TCP 重连、原 UUID 去重、非 root 回执读取和补发。第二次试用中重启 ocserv 并换用另一份配置，核对旧事务拒绝提交、原文件恢复且新进程未被重载。命名空间的 PID 1 是 Bash，服务管理器与计时器注册由脚本模拟。
+
+正式放行前，在原生 amd64、arm64 上分别实连，并用候选包与 Pilot 联调。必须逐项核对计时前中断、命令响应丢失超过 60 秒、整机试用中真实重启、等待确认时撤权、换世代及清理超过 90 天历史这五类故障。对照资源、事务日志、回执和中心互斥，验证真实 systemd 到期恢复。交叉编译和单仓回放不能替代这些检查；未通过时保持只读。接口见[受管事务](docs/managed.md)。
+
 ## GitHub Actions 流水线
 
 - **Build**（[.github/workflows/build.yml](.github/workflows/build.yml)）：推送 `main` 或提 PR 时，在原生 Linux `amd64` 和 `arm64` Runner 上编译并跑非 root 快速诊断冒烟测试；手动触发或推送 `v*` 标签时，额外执行 `make check`、`go test -race`、离线回放对比和 `make dist`。

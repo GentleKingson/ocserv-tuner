@@ -155,6 +155,7 @@ func (s *Store) RestorePlan(ctx context.Context, id ID, drift bool) (tuning.Plan
 		op.Before = now
 		op.Target = target
 		op.DependsOn = nil
+		op.Control, op.BootBefore = nil, nil
 		if op.Scope.Host != p.BootID {
 			return p, fmt.Errorf("resource identity requires revalidation")
 		}
@@ -169,7 +170,10 @@ func (s *Store) StartupCheck(unit string) error {
 		return ErrIntegrity
 	}
 	r, e := s.Active()
-	if e != nil || r.ID == "" || r.Boot == boot() && r.State != RecoveryRequired {
+	// Retrying a managed repair moves back to ROLLING_BACK before the
+	// restored file has passed validation. Keep guarding it throughout.
+	guarded := r.State == RecoveryRequired || r.RequestID != "" && r.State == RollingBack
+	if e != nil || r.ID == "" || r.Boot == boot() && !guarded {
 		return e
 	}
 	entries, e := s.Entries(r.ID)

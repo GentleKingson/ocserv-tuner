@@ -25,7 +25,100 @@ type Adapter struct {
 }
 
 func (a Adapter) Runtime() *Runtime {
-	return &Runtime{Arm: system.Arm, Disarm: system.Disarm, Prepare: a.Prepare, Execute: a.Execute, Check: a.Check}
+	return &Runtime{Arm: system.Arm, Disarm: system.Disarm, Prepare: a.Prepare, Execute: a.Execute, Check: a.Check, restoredControl: a.restoredControl}
+}
+
+// BindManaged runs after budgeting on both preview and live resampling. Only
+// selected keys belong to the approval, not their entire shared sysctl file.
+func (a Adapter) BindManaged(ctx context.Context, p tuning.Plan, config string) (tuning.Plan, error) {
+	control, err := ocserv.ReadControl(ctx, a.Root, a.Run)
+	if err != nil {
+		return tuning.Plan{}, err
+	}
+	if control.Config != config {
+		return tuning.Plan{}, fmt.Errorf("%w: ocserv configuration changed during sampling", ErrDrift)
+	}
+	p.Operations = slices.Clone(p.Operations)
+	for i := range p.Operations {
+		op := &p.Operations[i]
+		op.Control = &control
+		if op.Kind == "sysctl" {
+			d, err := network.ResolveSysctl(a.Root, op.Key)
+			if err != nil {
+				return tuning.Plan{}, fmt.Errorf("%s: %w", op.Key, err)
+			}
+			op.BootBefore = &d
+		}
+	}
+	p.Digest = p.Hash()
+	return p, nil
+}
+
+func (a Adapter) checkControl(ctx context.Context, op tuning.Operation) error {
+	if op.Control == nil {
+		return ErrIntegrity
+	}
+	current, err := ocserv.ReadControl(ctx, a.Root, a.Run)
+	if err != nil {
+		return err
+	}
+	if current != *op.Control || op.Kind == "ocserv" && current.Config != op.Scope.Config {
+		return fmt.Errorf("%w: ocserv process or configuration changed", ErrDrift)
+	}
+	return nil
+}
+
+func (a Adapter) bootDefinition(op tuning.Operation) (network.Definition, error) {
+	d, err := network.ResolveSysctl(a.Root, op.Key)
+	if err == nil && op.BootBefore != nil && d != *op.BootBefore {
+		err = fmt.Errorf("%w: boot definition changed for %s", ErrDrift, op.Key)
+	}
+	return d, err
+}
+
+// After an offline restore the old PID cannot return. Verify only the
+// resources that were actually prepared, then pin the live health check to
+// the service now running. A transport-only trial never edited its config.
+func (a Adapter) restoredControl(ctx context.Context, entries []Entry) (ocserv.Control, error) {
+	c, err := ocserv.ReadControl(ctx, a.Root, a.Run)
+	if err != nil {
+		return c, err
+	}
+	for _, en := range entries {
+		if en.Stage != "prepared" || en.Persistent {
+			continue
+		}
+		op := en.Operation
+		var value string
+		switch op.Kind {
+		case "ocserv":
+			if op.Control == nil || c.Config != op.Control.Config || c.Resolved != op.Control.Resolved {
+				return c, ErrDrift
+			}
+			img, err := Capture(en.Path)
+			if err != nil {
+				return c, err
+			}
+			value, err = ocserv.Value(img.Data, "", op.Key)
+			if err != nil {
+				return c, err
+			}
+		case "sysctl":
+			if err := a.checkSysctlNamespace(op, true); err != nil {
+				return c, err
+			}
+			value, err = readValue(a.kernel(op.Key))
+			if err != nil {
+				return c, err
+			}
+		default:
+			return c, ErrIntegrity
+		}
+		if value != op.Before {
+			return c, fmt.Errorf("%w: inspect restored %s", ErrDrift, op.Key)
+		}
+	}
+	return c, nil
 }
 
 func (a Adapter) kernel(k string) string {
@@ -124,7 +217,7 @@ func (a Adapter) Prepare(ctx context.Context, op tuning.Operation, persistent bo
 		if err := a.checkSysctlNamespace(op, false); err != nil {
 			return en, err
 		}
-		d, e := network.ResolveSysctl(a.Root, op.Key)
+		d, e := a.bootDefinition(op)
 		if e != nil {
 			return en, e
 		}
@@ -253,7 +346,10 @@ func (a Adapter) runtimeSysctl(en Entry, phase Phase) error {
 			if d.Value == "" {
 				return fmt.Errorf("boot value unknown for %s", op.Key)
 			}
-			want = d.Value
+			if v != d.Value {
+				return fmt.Errorf("%w: %s differs from restored boot configuration", ErrDrift, op.Key)
+			}
+			return nil
 		}
 		if v == want {
 			return nil
@@ -331,9 +427,29 @@ func restoreFile(en Entry) error {
 
 func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 	op := en.Operation
+	if en.bootRecovery {
+		a.Boot = true
+	}
+	if en.ReloadVia != "" {
+		if en.ReloadVia != "occtl" || op.Kind == "ocserv" && op.Scope.Service != "ocserv.service" {
+			return ErrIntegrity
+		}
+		// Undo must be able to restore the original file even if the old
+		// process is gone. Recheck the owner immediately before reloading.
+		if phase != Undo {
+			if err := a.checkControl(ctx, op); err != nil {
+				return err
+			}
+		}
+	}
 	if op.Kind == "sysctl" {
 		if err := a.checkSysctlNamespace(op, phase == Undo); err != nil {
 			return err
+		}
+		if op.BootBefore != nil && phase != Undo && !(phase == Verify && en.Persistent) {
+			if _, err := a.bootDefinition(op); err != nil {
+				return err
+			}
 		}
 	}
 	if op.Kind == "qdisc" && !en.Persistent {
@@ -344,7 +460,7 @@ func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 		return err
 	}
 	if op.Kind == "sysctl" && !en.Persistent {
-		if phase == Verify && en.Image != nil {
+		if phase == Verify && en.Image != nil && op.BootBefore == nil {
 			now, e := Capture(en.Path)
 			if e != nil {
 				return e
@@ -438,6 +554,18 @@ func (a Adapter) Execute(ctx context.Context, en Entry, phase Phase) error {
 		if a.Boot {
 			return nil
 		}
+		if en.ReloadVia == "occtl" {
+			if err := a.checkControl(ctx, op); err != nil {
+				if phase == Undo && en.localRepair && op.Control != nil {
+					// Only the file is restored. The transaction remains pending
+					// until the administrator starts the service and retries.
+					return ocserv.CheckStopped(ctx, a.Root, a.Run, *op.Control)
+				}
+				return err
+			}
+			_, err := a.Run(ctx, "occtl", "reload")
+			return err
+		}
 		_, e := a.Run(ctx, "systemctl", "reload", unit)
 		return e
 	}
@@ -507,6 +635,11 @@ func (a Adapter) Check(ctx context.Context, p tuning.Plan) (Health, error) {
 	}
 	for _, k := range []string{"readback", "service", "routes", "listeners"} {
 		h.Checks[k] = true
+	}
+	if len(p.Operations) > 0 && p.Operations[0].Control != nil {
+		if err := a.checkControl(ctx, p.Operations[0]); err != nil {
+			return h, err
+		}
 	}
 	return h, nil
 }

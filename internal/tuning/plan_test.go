@@ -3,9 +3,33 @@ package tuning
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
+
+func TestApprovalReplansBudget(t *testing.T) {
+	s := sample()
+	s.Parameters["net.ipv4.tcp_wmem"] = system.Valid("test", "4096 16384 4194304")
+	u := Intent{Mode: Throughput, Dedicated: true, Module: "transport", Download: 500000000, Upload: 100000000, RTT: 160 * time.Millisecond, Clients: 4, ApplyRecommended: true}
+	build := func(headroom uint64) Plan {
+		s.Host.Headroom.Value = headroom
+		p, err := Build(s, nil, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	a, b := build(256<<20), build(192<<20)
+	digest := a.ApprovalDigest("occtl")
+	if a.Digest == b.Digest || a.Cost.Peak == 0 || !b.Approved("occtl", digest) || b.Approved("systemctl", digest) {
+		t.Fatal(a.Operations, b.Operations, a.Cost)
+	}
+	low := build(4*a.Cost.Peak - 1)
+	if len(low.Operations) != 0 || low.Approved("occtl", digest) || low.Approved("occtl", low.ApprovalDigest("occtl")) {
+		t.Fatal(low.Operations)
+	}
+}
 
 func TestSharedBudget(t *testing.T) {
 	s := sample()

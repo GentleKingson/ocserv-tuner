@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -56,6 +57,41 @@ func fakeRuntime(path string) *Runtime {
 			}
 			return nil
 		}}
+}
+
+func TestApprovalRejectsBeforeClaim(t *testing.T) {
+	s := testStore(t)
+	path := filepath.Join(s.Root, "value")
+	fixtureFile(t, path, "90")
+	s.Runtime = fakeRuntime(path)
+	p, o := managedPlan()
+	last := p.Operations[0]
+	last.Key = "mobile-dpd"
+	p.Operations = append(p.Operations, last)
+	o.ApprovalDigest = p.ApprovalDigest("occtl")
+	for _, change := range []func(*tuning.Plan){
+		func(q *tuning.Plan) { q.Operations = nil },
+		func(q *tuning.Plan) { q.Operations = q.Operations[:1] },
+		func(q *tuning.Plan) { q.Operations = append(q.Operations, last) },
+		func(q *tuning.Plan) { q.Operations[1].Before = "91" },
+		func(q *tuning.Plan) { slices.Reverse(q.Operations) },
+		func(q *tuning.Plan) { q.BootID = "different" },
+		func(q *tuning.Plan) { q.Cost.Peak = 1 },
+	} {
+		q := p
+		q.Operations = slices.Clone(p.Operations)
+		change(&q)
+		q.Digest = q.Hash()
+		if id, err := s.Apply(t.Context(), q, o); id != "" || !errors.Is(err, ErrDrift) {
+			t.Fatal(id, err)
+		}
+	}
+	if rows, err := s.History(); err != nil || len(rows) != 0 {
+		t.Fatal(rows, err)
+	}
+	if v, err := os.ReadFile(path); err != nil || string(v) != "90" {
+		t.Fatal(string(v), err)
+	}
 }
 
 func TestConfirmMissingVerification(t *testing.T) {

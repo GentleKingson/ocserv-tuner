@@ -141,6 +141,143 @@ func TunerUnit(name string) bool {
 	return name == system.RecoveryUnit || name == "ocserv-tuner-qdisc.service" || strings.HasPrefix(name, "ocserv-tuner-rollback@") || strings.HasPrefix(name, "ocserv-tuner-rollback-")
 }
 
+type Control struct {
+	PID        int    `json:"pid"`
+	StartTicks uint64 `json:"start_ticks"`
+	Config     string `json:"config"`
+	Resolved   string `json:"resolved"`
+}
+
+// ReadControl binds the default socket to one process lifetime and config.
+// ocserv-main can erase its argv, so also inspect the unit's ExecStart.
+func ReadControl(ctx context.Context, root string, run system.Command) (Control, error) {
+	var c Control
+	raw, err := run(ctx, "systemctl", "show", "-p", "LoadState,ActiveState,MainPID,ExecStart,EnvironmentFiles", "--", "ocserv.service")
+	if err != nil {
+		return c, err
+	}
+	active := false
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "ActiveState":
+			active = value == "active"
+		case "MainPID":
+			c.PID, err = strconv.Atoi(value)
+			if err != nil {
+				return c, err
+			}
+		case "ExecStart":
+			for _, m := range argRE.FindAllStringSubmatch(value, -1) {
+				if c.Config != "" && c.Config != m[1]+m[2] {
+					return c, fmt.Errorf("ambiguous ocserv.service configuration")
+				}
+				c.Config = m[1] + m[2]
+			}
+		}
+	}
+	if !active || c.PID <= 0 {
+		return c, fmt.Errorf("ocserv.service has no active MainPID")
+	}
+	raw, err = run(ctx, "occtl", "--json", "show", "status")
+	if err != nil {
+		return c, err
+	}
+	var status struct {
+		PID int `json:"Server PID"`
+	}
+	if err := json.Unmarshal(raw, &status); err != nil {
+		return c, err
+	}
+	if status.PID != c.PID {
+		return c, fmt.Errorf("default occtl socket does not identify ocserv.service MainPID")
+	}
+	proc := filepath.Join(root, "proc", strconv.Itoa(c.PID))
+	exe, err := os.Readlink(filepath.Join(proc, "exe"))
+	if err != nil {
+		return c, err
+	}
+	if !isOcservBinary(exe) {
+		return c, fmt.Errorf("unexpected ocserv.service executable")
+	}
+	cmd, err := system.Read(filepath.Join(proc, "cmdline"))
+	if err != nil {
+		return c, err
+	}
+	if config := configArg(strings.Split(cmd, "\x00")); config != "" {
+		if c.Config != "" && c.Config != config {
+			return c, fmt.Errorf("ocserv process and unit configurations differ")
+		}
+		c.Config = config
+	}
+	if !filepath.IsAbs(c.Config) {
+		return c, fmt.Errorf("cannot identify ocserv.service configuration")
+	}
+	c.Resolved, err = filepath.EvalSymlinks(filepath.Join(root, c.Config))
+	if err != nil {
+		return c, err
+	}
+	stat, err := system.Read(filepath.Join(proc, "stat"))
+	if err != nil {
+		return c, err
+	}
+	// Field 22 is starttime. The parenthesized comm can contain spaces and ')'.
+	end := strings.LastIndexByte(stat, ')')
+	fields := strings.Fields(stat[end+1:])
+	if end < 0 || len(fields) < 20 {
+		return c, fmt.Errorf("missing ocserv process start time")
+	}
+	c.StartTicks, err = strconv.ParseUint(fields[19], 10, 64)
+	return c, err
+}
+
+// CheckStopped is only for local repair. A failed occtl query cannot prove
+// the daemon is gone: check the manager, running processes and kernel sockets.
+func CheckStopped(ctx context.Context, root string, run system.Command, old Control) error {
+	raw, err := run(ctx, "systemctl", "show", "-p", "LoadState,ActiveState,SubState,MainPID,ControlPID", "--", "ocserv.service")
+	if err != nil {
+		return err
+	}
+	fields := strings.Fields(string(raw))
+	for _, want := range []string{"LoadState=loaded", "ActiveState=inactive", "SubState=dead", "MainPID=0", "ControlPID=0"} {
+		if len(fields) != 5 || !slices.Contains(fields, want) {
+			return fmt.Errorf("cannot verify ocserv.service is stopped")
+		}
+	}
+	proc := filepath.Join(root, "proc")
+	processes, err := os.ReadDir(proc)
+	if err != nil {
+		return err
+	}
+	for _, entry := range processes {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		if pid == old.PID {
+			return fmt.Errorf("original ocserv PID still present")
+		}
+		name, err := system.Read(filepath.Join(proc, entry.Name(), "comm"))
+		if os.IsNotExist(err) {
+			continue // Process exited after ReadDir.
+		}
+		if err != nil {
+			return err
+		}
+		if isOcservBinary(name) {
+			return fmt.Errorf("another ocserv process is present")
+		}
+	}
+	sockets, err := system.Read(filepath.Join(proc, "net/unix"))
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(sockets, "Num ") || strings.Contains(sockets, "/run/occtl.socket") {
+		return fmt.Errorf("cannot verify default occtl socket is unused")
+	}
+	return nil
+}
+
 func isOcservBinary(cmd string) bool {
 	cmd = strings.TrimLeft(strings.TrimSpace(cmd), "-@+!:")
 	cmd = strings.Trim(cmd, `"'`)
