@@ -19,6 +19,12 @@ func budget(s system.Snapshot, u Intent) uint64 {
 	return b
 }
 
+var defaultUnitBytes = map[string]uint64{
+	"net.netfilter.nf_conntrack_max": 320,
+	"net.core.netdev_max_backlog":    2048,
+	"LimitNOFILE":                    1024,
+}
+
 func cost(s system.Snapshot, u Intent, d Decision) (Cost, error) {
 	sp, _ := Lookup(d.Key)
 	var c Cost
@@ -28,7 +34,7 @@ func cost(s system.Snapshot, u Intent, d Decision) (Cost, error) {
 	if s.Host.CPUQuota.Status != "valid" || s.Host.CPUQuota.Value <= 0 || metric(s, "cpu_safe") == 0 {
 		return c, errRange
 	}
-	if sp.Kind == "sysctl" && metric(s, "impact_known") == 0 {
+	if sp.Kind == "sysctl" && !u.Dedicated && metric(s, "impact_known") == 0 {
 		return c, errRange
 	}
 	before, target := number(d.Before), number(d.Candidate)
@@ -49,6 +55,12 @@ func cost(s system.Snapshot, u Intent, d Decision) (Cost, error) {
 		size = 2
 	case "count":
 		size = metric(s, d.Key+".bytes_per_unit")
+		if size == 0 {
+			size = u.UnitBytes[d.Key]
+		}
+		if size == 0 {
+			size = defaultUnitBytes[d.Key]
+		}
 	case "queue":
 		size = metric(s, "queue_peak_bytes")
 		before = 0

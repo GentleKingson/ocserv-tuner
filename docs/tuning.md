@@ -19,7 +19,7 @@ go run ./cmd/ocserv-tuner apply --dry-run --mode balanced --bandwidth 500Mbps --
 
 ## 资源边界与安全护栏
 
-在隔离测试机上使用正常采样窗口。`--quick` 缺少 CPU 差分会阻止资源型变更。仅当管理员确认整台主机及其他服务的影响范围后，才可在策略 JSON 中声明 `"dedicated_host": true`。`--clients` 须覆盖资源预算内的并发连接数；策略中的 `bytes_per_unit` 按完整参数名声明单位峰值字节数，缺测时保留原值。内存压力或 CPU 余量无法判定时阻止扩容。
+在隔离测试机上使用正常采样窗口。`--quick` 缺少 CPU 差分会阻止资源型变更。仅当管理员确认整台主机及其他服务的影响范围后，才传入 `--dedicated-host` 或在策略 JSON 中声明 `"dedicated_host": true` 以放行主机级 `sysctl` 变更。`--clients` 须覆盖资源预算内的并发连接数；`nf_conntrack_max`（320 B）、`netdev_max_backlog`（2048 B）和 `LimitNOFILE`（1024 B）内置保守默认单价，可用策略中的 `bytes_per_unit` 覆盖，其余计数项未声明 `bytes_per_unit` 时保留原值。内存压力或 CPU 余量无法判定时阻止扩容。
 
 队列变更额外要求在策略 JSON 中声明 `device`、`queue_peak_bytes`、`dedicated_host: true` 且 `tc` 结构可完整解析。设置 `cake <bps>` 时须同时声明经核实的 `controlled_egress_bps`，速率须为 8 的倍数且不超过出口速率。临时 TUN 队列试用仅支持 `apply --temporary`，不持久化。参见[恢复手册](recovery.md)。
 
@@ -34,7 +34,7 @@ ocserv-tuner plan --service ocserv.service --module ocserv --vpn-user lab --set 
 sudo ocserv-tuner apply --service ocserv.service --module ocserv --vpn-user lab --set no-udp=true --temporary --alternate-access --yes --rollback-timeout 300s
 ```
 
-2. 专用主机可用 `ocserv-tuner plan --module transport --set net.ipv4.tcp_congestion_control=bbr` 预览 BBR 变更。`ocserv-tuner status --service ocserv.service --json` 的 `outer_tcp_all_bbr` 字段用于核对 `ocserv-worker` 已建立外层 TCP 连接是否全部使用 BBR。
+2. 专用主机可用 `ocserv-tuner plan --dedicated-host --module transport --set net.ipv4.tcp_congestion_control=bbr` 预览 BBR 变更。`ocserv-tuner status --service ocserv.service --json` 的 `outer_tcp_all_bbr` 字段用于核对 `ocserv-worker` 已建立外层 TCP 连接是否全部使用 BBR。
 
 ## 在非 Linux 主机上回放预览
 

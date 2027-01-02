@@ -13,11 +13,11 @@ ocserv-tuner diagnose --quick
 ocserv-tuner plan --mode balanced
 ```
 
-传入带宽、RTT 与并发预算即可计算内核 TCP/UDP 缓冲区与 ocserv 参数建议；加上 `--recommended` 可预览将会生成的全部可执行变更，或在核对后用 `apply` 执行。应用变更前，请按[恢复手册](docs/recovery.md)部署回滚保护服务，并保留一条不依赖 VPN 的独立 SSH/控制台通道。
+传入带宽、RTT 与并发预算即可计算内核 TCP/UDP 缓冲区与 ocserv 参数建议；加上 `--recommended` 可预览将会生成的全部可执行变更，专用主机同时加上 `--dedicated-host` 以放行整机 `sysctl` 调优（只改 `ocserv` 配置无需此项）。应用变更前，请按[恢复手册](docs/recovery.md)部署回滚保护服务，并保留一条不依赖 VPN 的独立 SSH/控制台通道。
 
 ```sh
-ocserv-tuner plan --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --recommended
-sudo ocserv-tuner apply --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --recommended --alternate-access --yes
+ocserv-tuner plan --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --dedicated-host --recommended
+sudo ocserv-tuner apply --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --dedicated-host --recommended --alternate-access --yes
 ```
 
 查看[调优选项](docs/tuning.md)了解各模式与受控参数。
@@ -39,7 +39,7 @@ sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem
 ## 核心命令
 
 - **状态与诊断**：`status`、`diagnose`（支持 `--quick`、`--watch`、`--module ocserv|host|transport|queue`、`--replay`、`--json`、`--redact`）
-- **规划与应用**：`plan`、`apply`（支持 `--mode auto|balanced|throughput|latency|stability`、`--recommended`、`--set key=value`、`--exclude`、`--policy`、`--dry-run`、`--temporary`）
+- **规划与应用**：`plan`、`apply`（支持 `--mode auto|balanced|throughput|latency|stability`、`--recommended`、`--dedicated-host`、`--set key=value`、`--exclude`、`--policy`、`--dry-run`、`--temporary`）
 - **事务与恢复**：`confirm`、`transaction status|extend`、`rollback`、`restore`、`recover`、`snapshot list|create|show|diff`、`history`、`drift`
 - **工具维护**：`version`、`update`、`uninstall`
 

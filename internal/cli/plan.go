@@ -25,7 +25,7 @@ type planFlags struct {
 	rtt                                               time.Duration
 	set                                               map[string]string
 	exclude                                           []string
-	dry, recommended                                  bool
+	dry, recommended, dedicated                       bool
 }
 
 func (p *planFlags) bind(fs *flag.FlagSet) {
@@ -40,6 +40,7 @@ func (p *planFlags) bind(fs *flag.FlagSet) {
 	fs.DurationVar(&p.rtt, "rtt", 0, "RTT")
 	fs.BoolVar(&p.dry, "dry-run", false, "preview")
 	fs.BoolVar(&p.recommended, "recommended", false, "apply budget-safe server recommendations")
+	fs.BoolVar(&p.dedicated, "dedicated-host", false, "allow host-wide sysctl tuning on a dedicated host")
 	fs.Func("exclude", "keys", func(s string) error { p.exclude = append(p.exclude, strings.Split(s, ",")...); return nil })
 	p.set = map[string]string{}
 	fs.Func("set", "key=value", func(s string) error {
@@ -118,6 +119,9 @@ func (p planFlags) intent(module string) (tuning.Intent, error) {
 	}
 	if p.recommended {
 		u.ApplyRecommended = true
+	}
+	if p.dedicated {
+		u.Dedicated = true
 	}
 	if u.Set == nil {
 		u.Set = map[string]string{}

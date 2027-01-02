@@ -118,6 +118,8 @@ func Build(s system.Snapshot, f []diagnose.Finding, u Intent) (Plan, error) {
 					d.Reason = "CPU quota unavailable: " + s.Host.CPUQuota.Source + " " + s.Host.CPUQuota.Reason
 				case metric(s, "cpu_safe") == 0:
 					d.Reason = "CPU busy or missing CPU samples"
+				case sp.Kind == "sysctl" && !u.Dedicated && metric(s, "impact_known") == 0:
+					d.Reason = "requires --dedicated-host or dedicated_host policy"
 				case e != nil:
 					d.Reason = "unknown resource impact"
 				case s.Host.Headroom.Status != "valid":

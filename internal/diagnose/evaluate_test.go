@@ -81,3 +81,37 @@ func TestAmbiguousConfig(t *testing.T) {
 		t.Fatal(Evaluate(s))
 	}
 }
+
+func TestHostFindingConfidenceTiers(t *testing.T) {
+	// TCP-001 stays medium below 10% or below 1000 out segments, and promotes to high at >=10% with >=1000 out segments.
+	lowVolume := system.Snapshot{Deltas: metrics{"Tcp.RetransSegs": value(150), "Tcp.OutSegs": value(999)}}
+	if !has(lowVolume, "TCP-001", "medium") {
+		t.Fatalf("expected medium TCP-001 below 1000 segments, got %+v", Evaluate(lowVolume))
+	}
+	lowRatio := system.Snapshot{Deltas: metrics{"Tcp.RetransSegs": value(99), "Tcp.OutSegs": value(1000)}}
+	if !has(lowRatio, "TCP-001", "medium") {
+		t.Fatalf("expected medium TCP-001 at 9.9%% retrans, got %+v", Evaluate(lowRatio))
+	}
+	highTCP := system.Snapshot{Deltas: metrics{"Tcp.RetransSegs": value(100), "Tcp.OutSegs": value(1000)}}
+	if !has(highTCP, "TCP-001", "high") {
+		t.Fatalf("expected high TCP-001 at 10%% retrans and 1000 segments, got %+v", Evaluate(highTCP))
+	}
+
+	// NIC-001 promotes to high at >=10 softnet drops unless host CPU steal is >=10%.
+	fewDrops := system.Snapshot{Deltas: metrics{"softnet.dropped": value(9), "cpu.total": value(100), "cpu.steal": value(0)}}
+	if !has(fewDrops, "NIC-001", "medium") {
+		t.Fatalf("expected medium NIC-001 below 10 drops, got %+v", Evaluate(fewDrops))
+	}
+	highSteal := system.Snapshot{Deltas: metrics{"softnet.dropped": value(25), "cpu.total": value(100), "cpu.steal": value(10)}}
+	if !has(highSteal, "NIC-001", "medium") {
+		t.Fatalf("expected medium NIC-001 under >=10%% CPU steal, got %+v", Evaluate(highSteal))
+	}
+	cleanDrops := system.Snapshot{Deltas: metrics{"softnet.dropped": value(10), "cpu.total": value(100), "cpu.steal": value(9)}}
+	if !has(cleanDrops, "NIC-001", "high") {
+		t.Fatalf("expected high NIC-001 with >=10 drops and <10%% steal, got %+v", Evaluate(cleanDrops))
+	}
+	noCPU := system.Snapshot{Deltas: metrics{"softnet.dropped": value(10)}}
+	if !has(noCPU, "NIC-001", "high") {
+		t.Fatalf("expected high NIC-001 when steal is absent and drops >=10, got %+v", Evaluate(noCPU))
+	}
+}

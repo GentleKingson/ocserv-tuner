@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
@@ -53,6 +55,65 @@ func TestRecommendedReplay(t *testing.T) {
 	}
 	if ops["dpd"] != "30" || ops["mobile-dpd"] != "300" || ops["try-mtu-discovery"] != "true" {
 		t.Fatalf("expected server ocserv recommendations to promote, got %v", ops)
+	}
+}
+
+func TestDedicatedHostFlag(t *testing.T) {
+	replay := filepath.Join(t.TempDir(), "host.json")
+	raw := `{
+  "schema_version": 1,
+  "boot_id": "lab",
+  "start": "2026-12-26T10:00:00Z",
+  "end": "2026-12-26T10:00:20Z",
+  "host": {
+    "os": "Debian 13",
+    "arch": "amd64",
+    "headroom_bytes": {"status":"valid","source":"fixture","value":268435456,"observed_at":"2026-12-26T10:00:20Z","samples":1},
+    "virtualization": {"status":"unknown"},
+    "effective_cpus": {"status":"valid","source":"fixture","value":2,"observed_at":"2026-12-26T10:00:20Z","samples":1}
+  },
+  "instances": [{
+    "service": "ocserv.service",
+    "config": "/etc/ocserv/ocserv.conf",
+    "active": true,
+    "settings": {"dpd": "90", "mobile-dpd": "1800", "switch-to-tcp-timeout": "25", "try-mtu-discovery": "true"}
+  }],
+  "parameters": {
+    "net.ipv4.tcp_congestion_control": {"status":"valid","source":"fixture","value":"cubic","observed_at":"2026-12-26T10:00:20Z","samples":1}
+  },
+  "gauges": {
+    "cpu_safe": {"status":"valid","source":"fixture","value":1,"observed_at":"2026-12-26T10:00:20Z","samples":1},
+    "memory_safe": {"status":"valid","source":"fixture","value":1,"observed_at":"2026-12-26T10:00:20Z","samples":1},
+    "bbr_supported": {"status":"valid","source":"fixture","value":1,"observed_at":"2026-12-26T10:00:20Z","samples":1}
+  }
+}`
+	if err := os.WriteFile(replay, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	without, err := Preview(t.Context(), []string{"--replay", replay, "--mode", "balanced", "--recommended"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(without.Operations) != 0 {
+		t.Fatalf("expected no sysctl operations without --dedicated-host, got %+v", without.Operations)
+	}
+	var blockedReason string
+	for _, d := range without.Decisions {
+		if d.Key == "net.ipv4.tcp_congestion_control" {
+			blockedReason = d.Reason
+		}
+	}
+	if blockedReason != "requires --dedicated-host or dedicated_host policy" {
+		t.Fatalf("unexpected non-dedicated reason %q", blockedReason)
+	}
+
+	withFlag, err := Preview(t.Context(), []string{"--replay", replay, "--mode", "balanced", "--dedicated-host", "--recommended"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !withFlag.Intent.Dedicated || len(withFlag.Operations) != 1 || withFlag.Operations[0].Key != "net.ipv4.tcp_congestion_control" || withFlag.Operations[0].Target != "bbr" {
+		t.Fatalf("expected --dedicated-host to promote BBR, got dedicated=%v ops=%+v", withFlag.Intent.Dedicated, withFlag.Operations)
 	}
 }
 

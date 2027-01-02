@@ -13,11 +13,11 @@ ocserv-tuner diagnose --quick
 ocserv-tuner plan --mode balanced
 ```
 
-Provide bandwidth, RTT, and client-count budgets to calculate TCP/UDP buffer and `ocserv` targets. Add `--recommended` to preview or apply budget-safe server recommendations. Before applying live changes, set up the [recovery service](docs/recovery.md) and keep an independent SSH or console path outside the VPN.
+Provide bandwidth, RTT, and client-count budgets to calculate TCP/UDP buffer and `ocserv` targets. Add `--recommended` to preview or apply budget-safe server recommendations, and add `--dedicated-host` on dedicated hosts to allow host-wide `sysctl` changes (omit it when tuning `ocserv` only). Before applying live changes, set up the [recovery service](docs/recovery.md) and keep an independent SSH or console path outside the VPN.
 
 ```sh
-ocserv-tuner plan --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --recommended
-sudo ocserv-tuner apply --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --recommended --alternate-access --yes
+ocserv-tuner plan --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --dedicated-host --recommended
+sudo ocserv-tuner apply --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --dedicated-host --recommended --alternate-access --yes
 ```
 
 See [tuning options](docs/tuning.md) for modes, parameters, and resource limits.
@@ -39,7 +39,7 @@ The script verifies the manifest signature and installs `/usr/local/sbin/ocserv-
 ## Commands
 
 - **Inspect**: `status`, `diagnose` (`--quick`, `--watch`, `--module ocserv|host|transport|queue`, `--replay`, `--json`, `--redact`)
-- **Plan and apply**: `plan`, `apply` (`--mode auto|balanced|throughput|latency|stability`, `--recommended`, `--set key=value`, `--exclude`, `--policy`, `--dry-run`, `--temporary`)
+- **Plan and apply**: `plan`, `apply` (`--mode auto|balanced|throughput|latency|stability`, `--recommended`, `--dedicated-host`, `--set key=value`, `--exclude`, `--policy`, `--dry-run`, `--temporary`)
 - **Transactions and recovery**: `confirm`, `transaction status|extend`, `rollback`, `restore`, `recover`, `snapshot list|create|show|diff`, `history`, `drift`
 - **Maintenance**: `version`, `update`, `uninstall`
 

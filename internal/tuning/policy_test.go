@@ -202,3 +202,113 @@ func TestRecommendedQueueAndOverflowGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoModeDiagnoseRouting(t *testing.T) {
+	med := system.Snapshot{
+		Deltas: map[string]system.Measurement[uint64]{
+			"Tcp.RetransSegs": system.Valid("proc", uint64(50)),
+			"Tcp.OutSegs":     system.Valid("proc", uint64(500)),
+			"softnet.dropped": system.Valid("proc", uint64(5)),
+		},
+	}
+	if m := SelectMode(Auto, diagnose.Evaluate(med)); m != Balanced {
+		t.Fatalf("medium TCP/NIC findings should stay balanced, got %s", m)
+	}
+	highTCP := system.Snapshot{
+		Deltas: map[string]system.Measurement[uint64]{
+			"Tcp.RetransSegs": system.Valid("proc", uint64(100)),
+			"Tcp.OutSegs":     system.Valid("proc", uint64(1000)),
+		},
+	}
+	if m := SelectMode(Auto, diagnose.Evaluate(highTCP)); m != Throughput {
+		t.Fatalf("high TCP-001 should select throughput, got %s", m)
+	}
+	highBoth := system.Snapshot{
+		Deltas: map[string]system.Measurement[uint64]{
+			"Tcp.RetransSegs": system.Valid("proc", uint64(150)),
+			"Tcp.OutSegs":     system.Valid("proc", uint64(1000)),
+			"softnet.dropped": system.Valid("proc", uint64(10)),
+			"cpu.total":       system.Valid("proc", uint64(100)),
+			"cpu.steal":       system.Valid("proc", uint64(0)),
+		},
+	}
+	if m := SelectMode(Auto, diagnose.Evaluate(highBoth)); m != Latency {
+		t.Fatalf("high NIC-001 should take precedence over TCP-001 and select latency, got %s", m)
+	}
+}
+
+func TestDefaultUnitBytesAndDedicatedGate(t *testing.T) {
+	s := sample()
+	s.Host.Headroom.Value = 1 << 30
+	delete(s.Gauges, "impact_known")
+	s.Instances[0].Config = "/etc/ocserv/ocserv.conf"
+	s.Instances[0].Settings = map[string]string{"dpd": "90", "LimitNOFILE": "1024"}
+	s.Parameters = map[string]system.Measurement[string]{
+		"net.ipv4.tcp_congestion_control": system.Valid("proc", "cubic"),
+		"net.netfilter.nf_conntrack_max":  system.Valid("proc", "65536"),
+		"net.core.netdev_max_backlog":     system.Valid("proc", "1000"),
+		"net.core.somaxconn":              system.Valid("proc", "128"),
+	}
+	s.Gauges["bbr_supported"] = system.Valid("proc", uint64(1))
+	s.Gauges["nf_conntrack_count"] = system.Valid("proc", uint64(55000))
+	s.Gauges["nf_conntrack_max"] = system.Valid("proc", uint64(65536))
+	s.Gauges["net.core.somaxconn.pressure"] = system.Valid("proc", uint64(1))
+	s.Gauges["net.core.somaxconn.required"] = system.Valid("proc", uint64(512))
+	s.Deltas = map[string]system.Measurement[uint64]{"softnet.dropped": system.Valid("proc", uint64(12))}
+
+	// Without Dedicated or impact_known, sysctls block with an actionable message while LimitNOFILE still passes using default unit bytes.
+	blocked, err := Build(s, nil, Intent{Mode: Balanced, Clients: 1000, MemoryBudget: 128 << 20, ApplyRecommended: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]Decision{}
+	for _, d := range blocked.Decisions {
+		byKey[d.Key] = d
+	}
+	if d := byKey["net.ipv4.tcp_congestion_control"]; d.State != "blocked" || d.Reason != "requires --dedicated-host or dedicated_host policy" {
+		t.Fatalf("unexpected non-dedicated sysctl decision: %+v", d)
+	}
+	if d := byKey["LimitNOFILE"]; d.State != "change" || d.Cost.Peak != (5024-1024)*1024 {
+		t.Fatalf("expected LimitNOFILE to use 1024B default unit cost, got %+v", d)
+	}
+
+	// With Dedicated: true, default unit bytes unlock conntrack/backlog/LimitNOFILE while non-default somaxconn stays blocked.
+	allowed, err := Build(s, nil, Intent{Mode: Balanced, Dedicated: true, Clients: 1000, MemoryBudget: 128 << 20, ApplyRecommended: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]Decision{}
+	for _, d := range allowed.Decisions {
+		byKey[d.Key] = d
+	}
+	if d := byKey["net.ipv4.tcp_congestion_control"]; d.State != "change" || d.Target != "bbr" {
+		t.Fatalf("expected BBR to promote with Dedicated, got %+v", d)
+	}
+	if d := byKey["net.netfilter.nf_conntrack_max"]; d.State != "change" || d.Cost.Peak != (262144-65536)*320 {
+		t.Fatalf("expected nf_conntrack_max to use 320B default unit cost, got %+v", d)
+	}
+	if d := byKey["net.core.netdev_max_backlog"]; d.State != "change" || d.Cost.Peak != (4096-1000)*2048 {
+		t.Fatalf("expected netdev_max_backlog to use 2048B default unit cost, got %+v", d)
+	}
+	if d := byKey["net.core.somaxconn"]; d.State != "blocked" || d.Reason != "unknown resource impact" {
+		t.Fatalf("expected somaxconn without bytes_per_unit to stay blocked, got %+v", d)
+	}
+
+	// Explicit UnitBytes overrides the built-in default unit cost.
+	override, err := Build(s, nil, Intent{
+		Mode: Balanced, Dedicated: true, Clients: 1000, MemoryBudget: 128 << 20, ApplyRecommended: true,
+		UnitBytes: map[string]uint64{"net.core.netdev_max_backlog": 512},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range override.Decisions {
+		if d.Key == "net.core.netdev_max_backlog" {
+			if d.State != "change" || d.Cost.Peak != (4096-1000)*512 {
+				t.Fatalf("expected explicit UnitBytes override to apply, got %+v", d)
+			}
+			return
+		}
+	}
+	t.Fatal("missing netdev_max_backlog decision")
+}

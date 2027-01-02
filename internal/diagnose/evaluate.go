@@ -75,10 +75,18 @@ func Evaluate(s system.Snapshot) []Finding {
 		fs.add("VPS-001", "host", "medium", "medium", fmt.Sprintf("steal=%.1f%%", steal*100))
 	}
 	if ratio, ok := d.ratio("Tcp.RetransSegs", "Tcp.OutSegs"); ok && ratio >= 0.05 && d["Tcp.OutSegs"].Value >= 100 {
-		fs.add("TCP-001", "host", "medium", "medium", fmt.Sprintf("retrans=%.1f%%", ratio*100))
+		conf := "medium"
+		if ratio >= 0.10 && d["Tcp.OutSegs"].Value >= 1000 {
+			conf = "high"
+		}
+		fs.add("TCP-001", "host", "medium", conf, fmt.Sprintf("retrans=%.1f%%", ratio*100))
 	}
 	if d.positive("softnet.dropped") {
-		fs.add("NIC-001", "host", "medium", "medium", fmt.Sprintf("softnet.dropped=%d", d["softnet.dropped"].Value))
+		conf := "medium"
+		if d["softnet.dropped"].Value >= 10 && (!hasSteal || steal < 0.1) {
+			conf = "high"
+		}
+		fs.add("NIC-001", "host", "medium", conf, fmt.Sprintf("softnet.dropped=%d", d["softnet.dropped"].Value))
 	}
 	if ratio, ok := g.ratio("nf_conntrack_count", "nf_conntrack_max"); ok && ratio >= 0.9 {
 		fs.add("CT-001", "host", "medium", "high", fmt.Sprintf("conntrack=%.1f%%", ratio*100))

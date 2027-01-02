@@ -273,7 +273,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	var text string
 	switch {
 	case command == "" || *help:
-		text = msg(zh, "Usage", "用法") + "  ocserv-tuner {version|status|diagnose|plan|apply|confirm|transaction|rollback|restore|recover|snapshot|history|drift|update|uninstall} [--json] [--lang en|zh-CN]\n  diagnose [--quick | --watch 10m] [--check dtls] [--module host|ocserv|transport|queue] [--fail-on high]\n  plan|apply [--mode auto|balanced|throughput|latency|stability] [--recommended] [--module ocserv|transport|queue|resource] [--set key=value]\n  --config FILE --service UNIT --replay FILE --format text|json|markdown --redact\n  --tuner-config FILE --quiet --verbose --debug --non-interactive --no-color"
+		text = msg(zh, "Usage", "用法") + "  ocserv-tuner {version|status|diagnose|plan|apply|confirm|transaction|rollback|restore|recover|snapshot|history|drift|update|uninstall} [--json] [--lang en|zh-CN]\n  diagnose [--quick | --watch 10m] [--check dtls] [--module host|ocserv|transport|queue] [--fail-on high]\n  plan|apply [--mode auto|balanced|throughput|latency|stability] [--recommended] [--dedicated-host] [--module ocserv|transport|queue|resource] [--set key=value]\n  --config FILE --service UNIT --replay FILE --format text|json|markdown --redact\n  --tuner-config FILE --quiet --verbose --debug --non-interactive --no-color"
 		data = text
 	case command == "version":
 		data = map[string]string{"go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH}
