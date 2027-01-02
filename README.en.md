@@ -12,15 +12,19 @@ Editing `/etc/ocserv/ocserv.conf` and `sysctl` by hand usually fails in two ways
 
 ## Quick Start
 
-### 1. Install
+### 1. Install with one command
 
-Supports Linux `amd64` and `arm64` with systemd. Obtain [install.sh](scripts/install.sh) and the Ed25519 public key through an independent trusted channel, then run:
+Run this on the Linux host running `ocserv` to install the latest stable release. The installer supports `amd64` and `arm64` and requires systemd, Bash, curl, system CA certificates and OpenSSL 3:
 
 ```sh
-sudo bash scripts/install.sh v0.2.1 /path/to/trusted.pem
+curl -fsSL https://raw.githubusercontent.com/GentleKingson/ocserv-tuner/main/install.sh | sudo bash
 ```
 
-The script verifies the manifest signature and SHA-256 checksum, then installs `/usr/local/sbin/ocserv-tuner`.
+The [installer](install.sh) detects the architecture, verifies the Ed25519 signature, SHA-256 digest and version, then installs `/usr/local/sbin/ocserv-tuner`. It enables boot and queue recovery and adds a startup check to `ocserv.service` without editing `ocserv.conf` or restarting the VPN.
+
+To pin a version, replace `sudo bash` with `sudo bash -s -- --version 0.2.1`. Rerun the same version to repair missing recovery files. To upgrade, use `sudo ocserv-tuner update --yes`.
+
+If you prefer not to run a remote script from `main`, obtain the script and public key through an independent trusted channel and run `sudo bash install.sh v0.2.1 /path/to/trusted.pem` locally.
 
 ### 2. Inspect the host (read-only)
 
@@ -53,7 +57,7 @@ ocserv-tuner plan --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 -
 ### 4. Apply and confirm
 
 > [!WARNING]
-> Before running a live `apply`, enable `ocserv-tuner-recovery.service` and the startup guard described in [Recovery](docs/recovery.md), and keep an SSH or console path outside the VPN.
+> Before running a live `apply`, keep an SSH or console path outside the VPN. For custom service names or multiple instances, follow [Recovery](docs/recovery.md#准备恢复保护) to add the startup check to each target instance.
 
 ```sh
 sudo ocserv-tuner apply --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 \

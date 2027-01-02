@@ -7,10 +7,23 @@
 
 ## 准备恢复保护
 
-正式运行 `apply` 需要满足三项前置条件（工具在执行前会自动校验，不满足会直接拒绝）：
+[一键安装](../README.md#1-一键安装)已为默认的 `ocserv.service` 配置好保护。脚本安装发行包中的三个 systemd 单元，启用开机恢复和队列恢复。队列恢复仅在已有 `queue.json` 时执行；回滚模板 `ocserv-tuner-rollback@.service` 无需启用。安装时只重载 systemd 配置，不会启动恢复任务或重启 VPN。
+
+脚本会先用已验签的程序执行启动检查。已有的 `/var/lib/ocserv-tuner` 和 `/run/ocserv-tuner` 目录权限必须是 `0700`。脚本只复用归 root 所有、组和其他用户不可写的程序和 systemd 配置，拒绝符号链接。检查失败时，脚本不会新增启动保护。
+
+如果安装中断，或以前只装了二进制，指定同一版本重跑即可补齐保护。脚本遇到内容不同的同名文件会停止，请先核对差异。若安装时尚无 `ocserv.service`，脚本会预装启动检查，待服务安装后可用以下命令核对：
+
+```sh
+systemctl is-enabled ocserv-tuner-recovery.service ocserv-tuner-qdisc.service
+systemctl show -p After -p ExecStartPre ocserv.service
+```
+
+两个恢复服务都应显示 `enabled`，`After` 应包含 `ocserv-tuner-recovery.service`，`ExecStartPre` 应包含下方的启动检查命令。
+
+手动安装时请完成以下三步。自定义服务或多实例只需为每个目标实例补做第 3 步，将目录名和 `--startup-check` 参数中的 `ocserv.service` 一并换成实际单元名。启动检查需要 root 权限。
 
 1. 二进制固定安装在 `/usr/local/sbin/ocserv-tuner`。
-2. 将 `packaging/systemd/ocserv-tuner-recovery.service` 安装到 `/etc/systemd/system/` 并启用（如需持久化队列规则，一并启用 `ocserv-tuner-qdisc.service`）。
+2. 将同版本发行包中的三个 `.service` 文件安装到 `/etc/systemd/system/`。
 3. 如果本次变更会修改某个 `ocserv` 实例的配置，为该服务安装启动保护 drop-in（以 `ocserv.service` 为例）：
 
 ```ini
@@ -26,7 +39,7 @@ ExecStartPre=/usr/local/sbin/ocserv-tuner recover --startup-check ocserv.service
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl enable ocserv-tuner-recovery.service
+sudo systemctl enable ocserv-tuner-recovery.service ocserv-tuner-qdisc.service
 ```
 
 这套机制的作用很直接：如果机器在事务中途断电或重启，开机时 `ocserv-tuner-recovery.service` 会先于 `ocserv.service` 执行恢复，未完成恢复前 `ocserv.service` 的 `ExecStartPre` 会阻止它加载半成品配置。

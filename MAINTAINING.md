@@ -13,6 +13,9 @@ make check
 # 竞态检测
 go test -race -timeout 120s ./...
 
+# 安装回归测试（Linux，需要 sudo -n 和 unshare 私有挂载权限）
+timeout 60s bash tests/install.sh
+
 # 编译当前架构二进制到 build/ocserv-tuner
 make build
 
@@ -39,7 +42,7 @@ make dist VERSION=v0.2.1
 
 - [ ] 在 **Settings → Rules → Rulesets** 新建 Tag ruleset（状态 Active），匹配 `v*`，勾选 Restrict updates 和 Restrict deletions。
 - [ ] 在 **Settings → Environments** 新建 `release` 环境，仅允许 `v*` 标签部署，按需配置 Required reviewers 并关闭管理员绕过。
-- [ ] 生成生产用 Ed25519 密钥对：私钥 PEM 存入 `release` 环境的 `ED25519_PRIVATE_PEM` Secret，公钥 DER 的 Base64 存入同环境的 `PUBLIC_KEY_DER` Variable；公钥 PEM 与 `scripts/install.sh` 通过独立渠道保管和分发。
+- [ ] 生成生产用 Ed25519 密钥对：私钥 PEM 存入 `release` 环境的 `ED25519_PRIVATE_PEM` Secret，公钥 DER 的 Base64 存入同环境的 `PUBLIC_KEY_DER` Variable。将对应的公钥 PEM 固定在根目录 [install.sh](install.sh) 中，发布工作流会核对两者。另通过独立可信渠道分发脚本和公钥，供本地验签安装使用。
 
 ## 发布新版本
 

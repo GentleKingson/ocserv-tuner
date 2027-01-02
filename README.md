@@ -12,15 +12,19 @@
 
 ## 快速上手
 
-### 1. 安装二进制
+### 1. 一键安装
 
-支持 Linux `amd64` 和 `arm64`（需使用 systemd）。从可信渠道获取 [install.sh](scripts/install.sh) 和 Ed25519 公钥后执行：
+在运行 `ocserv` 的 Linux 主机上执行以下命令，默认安装最新正式版。支持 `amd64` 和 `arm64`，需要 systemd、Bash、curl、系统 CA 证书和 OpenSSL 3：
 
 ```sh
-sudo bash scripts/install.sh v0.2.1 /path/to/trusted.pem
+curl -fsSL https://raw.githubusercontent.com/GentleKingson/ocserv-tuner/main/install.sh | sudo bash
 ```
 
-脚本会校验清单签名和 SHA-256，并将程序安装到 `/usr/local/sbin/ocserv-tuner`。
+[安装脚本](install.sh) 自动识别架构，验证 Ed25519 签名、SHA-256 和版本后，将程序安装到 `/usr/local/sbin/ocserv-tuner`。脚本会启用开机恢复和队列恢复，并为 `ocserv.service` 添加启动检查，不改 `ocserv.conf`，也不重启 VPN。
+
+指定版本时，将命令末尾换成 `sudo bash -s -- --version 0.2.1`。重跑同一版本可补齐恢复保护，升级请用 `sudo ocserv-tuner update --yes`。
+
+如果不想直接执行 `main` 分支的远程脚本，可从独立可信渠道取得脚本和公钥，在本地运行 `sudo bash install.sh v0.2.1 /path/to/trusted.pem`。
 
 ### 2. 先做只读检查
 
@@ -53,7 +57,7 @@ ocserv-tuner plan --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 -
 ### 4. 应用并确认
 
 > [!WARNING]
-> 执行正式 `apply` 前，请先按[事务与恢复](docs/recovery.md)启用 `ocserv-tuner-recovery.service` 与启动保护，并保留一条不经过 VPN 的独立 SSH 或控制台通道。
+> 执行正式 `apply` 前，请保留一条不经过 VPN 的独立 SSH 或控制台通道。如果使用自定义服务名或多个实例，请先按[事务与恢复](docs/recovery.md#准备恢复保护)为目标实例配置启动检查。
 
 ```sh
 sudo ocserv-tuner apply --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 \
