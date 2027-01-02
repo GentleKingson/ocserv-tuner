@@ -25,17 +25,50 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Build on the native runner
+      - name: Build v0.3.0 archives on the native runner
         env:
           ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
           test "$(dpkg --print-architecture)" = "$ARCH"
           test "$(go env GOHOSTARCH)" = "$ARCH"
           test -c /dev/net/tun
-          make build
-          sudo apt-get update -o APT::Update::Error-Mode=any
-      - name: Server ocserv diagnostics and VPN smoke test
+          make dist VERSION=v0.3.0
+          go version -m "build/ocserv-tuner-linux-$ARCH" | grep -F "vcs.revision=$GITHUB_SHA"
+          (cd dist && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+          key=$(openssl genpkey -algorithm Ed25519)
+          openssl pkey -pubout -out dist/test.pub <<<"$key"
+          openssl pkeyutl -sign -rawin -inkey <(printf '%s\n' "$key") -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+          unset key
+      - name: Install the signed native archive and verify startup protection
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
+          sudo apt-get update -o APT::Update::Error-Mode=any
           sudo systemctl mask --runtime ocserv.service ocserv.socket
           sudo apt-get install -y --no-install-recommends ocserv openconnect dnsmasq-base dnsutils tcpdump nftables iputils-ping
+          sudo systemctl unmask --runtime ocserv.service
+          test "$(systemctl show -p LoadState --value ocserv.service)" = loaded
+          sudo bash -euo pipefail <<'INSTALL'
+          export assets=$PWD/dist
+          curl() { local url=${!#}; cp "$assets/${url##*/}" .; }
+          export -f curl
+          bash install.sh v0.3.0 "$assets/test.pub"
+          INSTALL
+          bin=/usr/local/sbin/ocserv-tuner
+          cmp "$bin" "build/ocserv-tuner-linux-$ARCH"
+          for unit in packaging/systemd/*.service; do
+            cmp "$unit" "/etc/systemd/system/${unit##*/}"
+          done
+          sha256sum "$bin" /etc/systemd/system/ocserv-tuner-*.service
+          systemctl show ocserv.service -p ExecStartPre -p After
+          sudo "$bin" recover --startup-check ocserv.service
+          test "$(id -u)" -ne 0
+          "$bin" version | grep -Fx "ocserv-tuner v0.3.0 linux/$ARCH"
+          "$bin" diagnose --quick --json | jq -e '.command == "diagnose" and .status == "success" and .tool_version == "v0.3.0"'
+          cp "$bin" build/ocserv-tuner
+      - name: Run VPN smoke test with the installed candidate
+        run: |
+          cmp /usr/local/sbin/ocserv-tuner build/ocserv-tuner
           sudo timeout 180 unshare -mnpf --kill-child --mount-proc bash tests/acceptance/vpn.sh "$(readlink /proc/self/ns/net)"
