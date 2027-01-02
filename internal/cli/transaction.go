@@ -101,10 +101,11 @@ func Transaction(ctx context.Context, args []string, s *transaction.Store) (repo
 	if args[0] == "recover" {
 		fs.BoolVar(&t.check, "check", false, "inspect")
 	}
-	if e := fs.Parse(args[1:]); e != nil {
+	pos, e := parseInterleaved(fs, args[1:])
+	if e != nil {
 		return report.Envelope{}, e
 	}
-	return t.dispatch(ctx, args[0], fs.Args(), s)
+	return t.dispatch(ctx, args[0], pos, s)
 }
 
 func (t txFlags) dispatch(ctx context.Context, cmd string, args []string, s *transaction.Store) (report.Envelope, error) {

@@ -60,14 +60,17 @@ func units(ctx context.Context, service string) []Unit {
 	var list []Unit
 	seen := map[int]bool{}
 	for _, name := range names {
-		b, e := system.Exec(ctx, "systemctl", "show", "-p", "ActiveState,MainPID,ExecStart,EnvironmentFiles", "--", name)
+		b, e := system.Exec(ctx, "systemctl", "show", "-p", "LoadState,ActiveState,MainPID,ExecStart,EnvironmentFiles", "--", name)
 		if e != nil {
 			continue
 		}
 		u := Unit{Service: name}
+		loadState := ""
 		for line := range strings.SplitSeq(string(b), "\n") {
 			key, v, _ := strings.Cut(line, "=")
 			switch key {
+			case "LoadState":
+				loadState = v
 			case "ActiveState":
 				u.Active = v == "active"
 			case "MainPID":
@@ -81,7 +84,11 @@ func units(ctx context.Context, service string) []Unit {
 					}
 				}
 			case "ExecStart":
-				u.ExecStart = v
+				if u.ExecStart != "" {
+					u.ExecStart = v + "\n" + u.ExecStart
+				} else {
+					u.ExecStart = v
+				}
 			case "EnvironmentFiles":
 				for _, p := range strings.Fields(v) {
 					if filepath.IsAbs(p) {
@@ -96,6 +103,9 @@ func units(ctx context.Context, service string) []Unit {
 					}
 				}
 			}
+		}
+		if service == "" && loadState == "not-found" {
+			continue
 		}
 		list = append(list, u)
 	}
@@ -130,6 +140,85 @@ func units(ctx context.Context, service string) []Unit {
 func TunerUnit(name string) bool {
 	return name == system.RecoveryUnit || name == "ocserv-tuner-qdisc.service" || strings.HasPrefix(name, "ocserv-tuner-rollback@") || strings.HasPrefix(name, "ocserv-tuner-rollback-")
 }
+
+func isOcservBinary(cmd string) bool {
+	cmd = strings.TrimLeft(strings.TrimSpace(cmd), "-@+!:")
+	cmd = strings.Trim(cmd, `"'`)
+	if cmd == "" {
+		return false
+	}
+	base := filepath.Base(cmd)
+	return base == "ocserv" || base == "ocserv-main"
+}
+
+func execStartIsOcserv(execStart string) (known, match bool) {
+	for line := range strings.SplitSeq(execStart, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, afterPath, ok := strings.Cut(line, "path="); ok {
+			p, rest, _ := strings.Cut(afterPath, ";")
+			p = strings.TrimSpace(p)
+			if p != "" {
+				known = true
+				if isOcservBinary(p) {
+					return true, true
+				}
+				if filepath.Base(p) == "env" {
+					if _, afterArgv, ok := strings.Cut(rest, "argv[]="); ok {
+						argv, _, _ := strings.Cut(afterArgv, ";")
+						fields := strings.Fields(argv)
+						for i := 1; i < len(fields); i++ {
+							f := fields[i]
+							if f == "--" {
+								if i+1 < len(fields) && isOcservBinary(fields[i+1]) {
+									return true, true
+								}
+								break
+							}
+							if strings.HasPrefix(f, "-") || strings.Contains(f, "=") {
+								continue
+							}
+							if isOcservBinary(f) {
+								return true, true
+							}
+							break
+						}
+					}
+				}
+			}
+			continue
+		}
+		if f := strings.Fields(line); len(f) > 0 && f[0] != "-c" {
+			known = true
+			if isOcservBinary(f[0]) {
+				return true, true
+			}
+		}
+	}
+	return known, false
+}
+
+func ocservUnit(u Unit) bool {
+	known := false
+	if len(u.Args) > 0 {
+		if arg0 := strings.TrimSpace(u.Args[0]); arg0 != "" {
+			known = true
+			if isOcservBinary(arg0) {
+				return true
+			}
+		}
+	}
+	if execKnown, match := execStartIsOcserv(u.ExecStart); execKnown {
+		known = true
+		if match {
+			return true
+		}
+	}
+	return !known
+}
+
 func Discover(ctx context.Context, o Options) ([]system.Instance, error) {
 	if o.Root == "" {
 		o.Root = "/"
@@ -158,7 +247,9 @@ func Discover(ctx context.Context, o Options) ([]system.Instance, error) {
 	if TunerUnit(o.Service) {
 		return nil, fmt.Errorf("not an ocserv instance")
 	}
-	o.Units = slices.DeleteFunc(slices.Clone(o.Units), func(u Unit) bool { return TunerUnit(u.Service) })
+	o.Units = slices.DeleteFunc(slices.Clone(o.Units), func(u Unit) bool {
+		return TunerUnit(u.Service) || (u.Service != o.Service && !ocservUnit(u))
+	})
 	var fallback string
 	for _, p := range []string{pkgPath, "/etc/ocserv/ocserv.conf", "/usr/local/etc/ocserv/ocserv.conf", "/opt/ocserv/etc/ocserv.conf"} {
 		if p != "" {

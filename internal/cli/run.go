@@ -37,6 +37,50 @@ const (
 	Pending
 )
 
+func isBoolFlag(fs *flag.FlagSet, arg string) bool {
+	name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+	if name == "" || strings.Contains(name, "=") {
+		return true
+	}
+	f := fs.Lookup(name)
+	if f == nil {
+		return false
+	}
+	bf, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && bf.IsBoolFlag()
+}
+
+func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for len(args) > 0 {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			break
+		}
+		consumed := len(args) - len(rest)
+		terminated := false
+		for i := 0; i < consumed; i++ {
+			if args[i] == "--" {
+				terminated = true
+				break
+			}
+			if !isBoolFlag(fs, args[i]) {
+				i++
+			}
+		}
+		if terminated {
+			pos = append(pos, rest...)
+			break
+		}
+		pos = append(pos, rest[0])
+		args = rest[1:]
+	}
+	return pos, nil
+}
+
 func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) int {
 	command := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -104,33 +148,46 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		fmt.Fprintln(stderr, err)
 		return code
 	}
-	if err := fs.Parse(args); err != nil && err != flag.ErrHelp {
-		return fail(Invalid, err)
-	} else if err == flag.ErrHelp {
-		*help = true
-	}
-	if command == "" && fs.NArg() > 0 {
-		command = fs.Arg(0)
-		rest := fs.Args()[1:]
-		if command == "update" || command == "uninstall" {
-			return maintenanceCommand(ctx, command, rest, commonFlags{
-				lang:    *lang,
-				config:  *config,
-				machine: *machine || *format == "json" || jsonRequested,
-				help:    *help,
-			}, out, stderr)
+	var pos []string
+	if command == "" {
+		if err := fs.Parse(args); err != nil && err != flag.ErrHelp {
+			return fail(Invalid, err)
+		} else if err == flag.ErrHelp {
+			*help = true
 		}
-		if command == "recover" {
-			rest = normalizeRecovery(rest)
+		if fs.NArg() > 0 {
+			command = fs.Arg(0)
+			rest := fs.Args()[1:]
+			if command == "update" || command == "uninstall" {
+				return maintenanceCommand(ctx, command, rest, commonFlags{
+					lang:    *lang,
+					config:  *config,
+					machine: *machine || *format == "json" || jsonRequested,
+					help:    *help,
+				}, out, stderr)
+			}
+			if command == "recover" {
+				rest = normalizeRecovery(rest)
+			}
+			var err error
+			pos, err = parseInterleaved(fs, rest)
+			if err != nil && err != flag.ErrHelp {
+				return fail(Invalid, err)
+			} else if err == flag.ErrHelp {
+				*help = true
+			}
 		}
-		if err := fs.Parse(rest); err != nil && err != flag.ErrHelp {
+	} else {
+		var err error
+		pos, err = parseInterleaved(fs, args)
+		if err != nil && err != flag.ErrHelp {
 			return fail(Invalid, err)
 		} else if err == flag.ErrHelp {
 			*help = true
 		}
 	}
-	if fs.NArg() > 0 && !txCommand(command) {
-		return fail(Invalid, fmt.Errorf("unexpected argument %q", fs.Arg(0)))
+	if len(pos) > 0 && !txCommand(command) {
+		return fail(Invalid, fmt.Errorf("unexpected argument %q", pos[0]))
 	}
 	*machine = *machine || *format == "json"
 	if command == "recover" {
@@ -169,7 +226,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 				invalid = true
 			}
 		})
-		if invalid || fs.NArg() > 0 {
+		if invalid || len(pos) > 0 {
 			return fail(Invalid, errArgs)
 		}
 	}
@@ -202,7 +259,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		return OK
 	}
 	if !*help && txCommand(command) {
-		env, txErr := tf.run(ctx, command, fs.Args(), pf, o, in, stderr, *batch || *machine, zh)
+		env, txErr := tf.run(ctx, command, pos, pf, o, in, stderr, *batch || *machine, zh)
 		code := transactionCode(env, txErr)
 		env.Command = command
 		if txErr != nil {

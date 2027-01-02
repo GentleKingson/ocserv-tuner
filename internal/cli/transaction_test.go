@@ -68,6 +68,94 @@ func TestWriteCommands(t *testing.T) {
 	if _, e = Transaction(ctx, []string{"transaction", "status"}, s); e != nil {
 		t.Fatal(e)
 	}
+	if _, e = Transaction(ctx, []string{"transaction", "extend", "30s"}, s); e == nil {
+		t.Fatal("extend without active transaction")
+	}
+}
+
+func TestTrailingFlags(t *testing.T) {
+	ctx := t.Context()
+	s, e := transaction.Open(filepath.Join(t.TempDir(), "store"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	s.Runtime = &transaction.Runtime{
+		Arm:    func(context.Context, string, uint64, time.Duration) error { return nil },
+		Disarm: func(context.Context, string, uint64) error { return nil },
+		Check:  func(context.Context, tuning.Plan) (transaction.Health, error) { return transaction.Health{}, nil },
+		Prepare: func(context.Context, tuning.Operation, bool) (transaction.Entry, error) {
+			return transaction.Entry{}, nil
+		},
+		Execute: func(context.Context, transaction.Entry, transaction.Phase) error { return nil },
+	}
+	p := tuning.Plan{
+		Schema:     1,
+		Tool:       report.Version,
+		Rules:      1,
+		BootID:     transaction.BootID(),
+		Operations: []tuning.Operation{{Kind: "ocserv", Key: "dpd", Before: "90", Target: "30", Activation: "reload", Risk: "medium"}},
+	}
+	p.Digest = p.Hash()
+	env, e := startPlan(ctx, s, p, transaction.Options{Authorized: true, AlternateAccess: true, Temporary: true})
+	if e != nil {
+		t.Fatal(e)
+	}
+	id := string(env.Data.(transaction.Status).ID)
+
+	// Trailing flags on Transaction helper work after positional subcommands/IDs.
+	if env, e = Transaction(ctx, []string{"transaction", "extend", "30s", "--rollback-timeout", "60s"}, s); e != nil || env.Data.(transaction.Status).Generation != 4 {
+		t.Fatalf("trailing flag on transaction extend failed: env=%+v err=%v", env, e)
+	}
+	if _, e = Transaction(ctx, []string{"confirm", id, "--yes"}, s); !errors.Is(e, transaction.ErrBusy) {
+		t.Fatalf("expected ErrBusy for temporary confirm with trailing flag, got %v", e)
+	}
+	if env, e = Transaction(ctx, []string{"rollback", id, "--yes"}, s); e != nil || env.Data.(transaction.Status).State != transaction.RolledBack {
+		t.Fatalf("trailing flag on rollback failed: env=%+v err=%v", env, e)
+	}
+
+	// Trailing --json / --lang / --help through Run for positional transaction commands.
+	for _, args := range [][]string{
+		{"transaction", "status", "--help", "--json"},
+		{"confirm", id, "--help", "--json"},
+		{"rollback", id, "--help", "--json"},
+		{"snapshot", "show", "snap-1", "--help", "--json"},
+		{"--lang", "zh-CN", "transaction", "extend", "30s", "--help", "--json"},
+	} {
+		code, out, errOut := invoke(t, args...)
+		if code != OK || errOut != "" || !strings.Contains(out, `"status":"success"`) {
+			t.Fatalf("%v: code=%d out=%q err=%q", args, code, out, errOut)
+		}
+	}
+
+	// Unknown trailing flag fails as Invalid with JSON envelope.
+	if code, out, _ := invoke(t, "transaction", "status", "--bogus", "--json"); code != Invalid || !strings.Contains(out, `"status":"error"`) {
+		t.Fatalf("unknown trailing flag: code=%d out=%q", code, out)
+	}
+
+	// POSIX -- stops flag parsing so a following flag stays positional.
+	if _, e = Transaction(ctx, []string{"transaction", "status", "--", "--yes"}, s); !errors.Is(e, errArgs) {
+		t.Fatalf("expected errArgs after -- terminator, got %v", e)
+	}
+	if code, _, _ := invoke(t, "version", "--", "--json"); code != Invalid {
+		t.Fatalf("expected Invalid for positional --json after --, got %d", code)
+	}
+
+	// Non-root Run with trailing --json reaches permission check rather than failing flag parsing.
+	if os.Geteuid() != 0 {
+		for _, args := range [][]string{
+			{"transaction", "status", "--json"},
+			{"transaction", "extend", "30s", "--json"},
+			{"confirm", id, "--json"},
+			{"rollback", id, "--json"},
+			{"snapshot", "list", "--json"},
+			{"restore", "baseline", "--yes", "--alternate-access", "--json"},
+		} {
+			code, out, _ := invoke(t, args...)
+			if code != Denied || !strings.Contains(out, `"status":"error"`) {
+				t.Fatalf("%v: expected Denied JSON envelope, got code=%d out=%q", args, code, out)
+			}
+		}
+	}
 }
 
 func TestLiveBudgetSignals(t *testing.T) {

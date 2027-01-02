@@ -67,6 +67,69 @@ func TestDiscoverUnits(t *testing.T) {
 	}
 }
 
+func TestDiscoverSkipsNonOcservCompanionUnits(t *testing.T) {
+	root := t.TempDir()
+	units := []Unit{
+		{
+			Service:   "ocserv.service",
+			Active:    true,
+			Args:      []string{"ocserv-main     ", ""},
+			ExecStart: "{ path=/usr/sbin/ocserv ; argv[]=/usr/sbin/ocserv --foreground --config /etc/ocserv/ocserv.conf ; ignore_errors=no }",
+		},
+		{
+			Service:   "ocservpilot-agent.service",
+			Active:    true,
+			Args:      []string{"/usr/bin/ocpilot-agent", "agent", ""},
+			ExecStart: "{ path=/usr/bin/ocpilot-agent ; argv[]=/usr/bin/ocpilot-agent agent ; ignore_errors=no }",
+		},
+		{
+			Service:   "ocserv-exporter.service",
+			Active:    true,
+			ExecStart: "{ path=/usr/local/bin/ocserv-exporter ; argv[]=/usr/local/bin/ocserv-exporter --config /etc/ocserv/ocserv.conf ; ignore_errors=no }",
+		},
+	}
+	got, err := Discover(t.Context(), Options{Root: root, Units: units})
+	if err != nil || len(got) != 1 || got[0].Service != "ocserv.service" || got[0].Config != "/etc/ocserv/ocserv.conf" {
+		t.Fatalf("expected only ocserv.service, got %+v err=%v", got, err)
+	}
+
+	// Stopped ocserv unit (empty Args, ExecStart only) and env-wrapped ocserv stay included.
+	wrapped := []Unit{
+		{
+			Service:   "ocserv.service",
+			Active:    false,
+			ExecStart: "{ path=/usr/sbin/ocserv ; argv[]=/usr/sbin/ocserv -c /etc/ocserv/ocserv.conf ; ignore_errors=no }",
+		},
+		{
+			Service:   "ocserv-env.service",
+			Active:    false,
+			ExecStart: "{ path=/usr/bin/env ; argv[]=/usr/bin/env OCSERV_MODE=1 /usr/sbin/ocserv -f -c /etc/ocserv/env.conf ; ignore_errors=no }",
+		},
+		{
+			Service:   "ocservpilot-agent.service",
+			Active:    true,
+			ExecStart: "{ path=/usr/bin/ocpilot-agent ; argv[]=/usr/bin/ocpilot-agent agent ; ignore_errors=no }",
+		},
+	}
+	got, err = Discover(t.Context(), Options{Root: root, Units: wrapped})
+	if err != nil || len(got) != 2 || got[0].Service != "ocserv.service" || got[1].Service != "ocserv-env.service" {
+		t.Fatalf("expected ocserv.service and ocserv-env.service, got %+v err=%v", got, err)
+	}
+
+	// Explicitly targeted custom wrapper unit is still preserved when requested via --service.
+	explicit, err := Discover(t.Context(), Options{
+		Root:    root,
+		Service: "my-vpn.service",
+		Units: []Unit{
+			{Service: "my-vpn.service", Active: true, ExecStart: "{ path=/bin/sh ; argv[]=/bin/sh -c 'exec /usr/sbin/ocserv -c /etc/ocserv/ocserv.conf' ; ignore_errors=no }"},
+			{Service: "ocservpilot-agent.service", Active: true, ExecStart: "{ path=/usr/bin/ocpilot-agent ; argv[]=/usr/bin/ocpilot-agent agent ; ignore_errors=no }"},
+		},
+	})
+	if err != nil || len(explicit) != 1 || explicit[0].Service != "my-vpn.service" {
+		t.Fatalf("expected explicit wrapper service to be kept, got %+v err=%v", explicit, err)
+	}
+}
+
 func TestListenerOwnership(t *testing.T) {
 	raw := `tcp LISTEN 0 128 [::]:443 [::]:* users:(("ocserv",pid=20,fd=7))
 udp UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:(("ocserv",pid=201,fd=8))
