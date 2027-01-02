@@ -1,55 +1,99 @@
 # ocserv-tuner
 
-[中文](README.md) · [Download the latest release](https://github.com/GentleKingson/ocserv-tuner/releases/latest) · [Tuning options](docs/tuning.md) · [Recovery](docs/recovery.md) · [Apache-2.0](LICENSE)
+[中文](README.md) · [Latest Release](https://github.com/GentleKingson/ocserv-tuner/releases/latest) · [Tuning Guide](docs/tuning.md) · [Recovery](docs/recovery.md) · [Maintaining](MAINTAINING.md)
 
-ocserv-tuner is a server-only CLI for auditing OpenConnect (`ocserv`) configurations and tuning Linux networking. It requires no companion client and leaves installing or upgrading `ocserv` to your package manager, focusing on server diagnostics, safe planning, atomic transactions, and automatic rollback protection.
+`ocserv-tuner` is a server-only CLI for inspecting OpenConnect (`ocserv`) hosts and tuning Linux networking. It needs no companion client and leaves installing or upgrading `ocserv` to your OS package manager. It reads live host and `ocserv` telemetry, calculates budget-safe parameter targets, and applies changes inside rollback-protected transactions.
 
-## Quick start
+## Why use it
 
-Run these read-only commands on a Linux server already running `ocserv` to inspect the host and preview recommended changes:
+Editing `/etc/ocserv/ocserv.conf` and `sysctl` by hand usually fails in two ways: oversized socket buffers can exhaust memory on small VPS hosts, and a bad config edit can lock you out of remote access.
+
+`ocserv-tuner` estimates peak memory cost from available headroom and client count before writing anything, validates `ocserv.conf` with `ocserv --test-config`, and arms an independent systemd rollback timer on every live change. If you do not confirm within the window, the server reverts automatically.
+
+## Quick Start
+
+### 1. Install
+
+Supports Linux `amd64` and `arm64` with systemd. Obtain [install.sh](scripts/install.sh) and the Ed25519 public key through an independent trusted channel, then run:
 
 ```sh
-ocserv-tuner diagnose --quick
-ocserv-tuner plan --mode balanced
+sudo bash scripts/install.sh v0.2.1 /path/to/trusted.pem
 ```
 
-Provide bandwidth, RTT, and client-count budgets to calculate TCP/UDP buffer and `ocserv` targets. Add `--recommended` to preview or apply budget-safe server recommendations, and add `--dedicated-host` on dedicated hosts to allow host-wide `sysctl` changes (omit it when tuning `ocserv` only). Before applying live changes, set up the [recovery service](docs/recovery.md) and keep an independent SSH or console path outside the VPN.
+The script verifies the manifest signature and SHA-256 checksum, then installs `/usr/local/sbin/ocserv-tuner`.
+
+### 2. Inspect the host (read-only)
+
+These commands never modify files or kernel state:
+
+```sh
+ocserv-tuner status
+ocserv-tuner diagnose --quick
+```
+
+Drop `--quick` to run the default 20-second sampling window for CPU, TCP retransmission, and softnet drop deltas.
+
+### 3. Preview a tuning plan
+
+Pass your link bandwidth, typical RTT, and expected concurrent clients to see current values, recommended targets, and estimated memory cost:
+
+```sh
+ocserv-tuner plan --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20
+```
+
+By default, `plan` only lists recommendations and leaves `operations` empty. Add two flags when you want to preview the exact operations that will run:
+
+- `--recommended`: promote budget-safe recommendations into executable operations.
+- `--dedicated-host`: allow host-wide `sysctl` changes (omit this on shared hosts if you only want to tune `ocserv`).
 
 ```sh
 ocserv-tuner plan --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --dedicated-host --recommended
-sudo ocserv-tuner apply --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 --dedicated-host --recommended --alternate-access --yes
 ```
 
-See [tuning options](docs/tuning.md) for modes, parameters, and resource limits.
+### 4. Apply and confirm
 
-## Install, update, and uninstall the CLI
-
-The server binary targets Linux x64 and ARM64 with systemd. Obtain the [install script](scripts/install.sh) and Ed25519 public key through an independent trusted channel, then run:
+> [!WARNING]
+> Before running a live `apply`, enable `ocserv-tuner-recovery.service` and the startup guard described in [Recovery](docs/recovery.md), and keep an SSH or console path outside the VPN.
 
 ```sh
-sudo bash scripts/install.sh vX.Y.Z /path/to/trusted.pem
+sudo ocserv-tuner apply --mode balanced --bandwidth 500Mbps --rtt 160ms --clients 20 \
+  --dedicated-host --recommended --alternate-access --yes
 ```
 
-The script verifies the manifest signature and installs `/usr/local/sbin/ocserv-tuner`. CLI maintenance commands:
+`apply` reloads `ocserv` without restarting active sessions and arms a 120-second rollback timer (exit code `16` means awaiting confirmation). Once you verify connectivity, confirm the transaction to persist `/etc/sysctl.d/90-ocserv-tuner.conf` and save the baseline snapshot:
 
-- Check for updates: `sudo ocserv-tuner update --check`
-- Apply an update: `sudo ocserv-tuner update --yes`
-- Uninstall the CLI: `sudo ocserv-tuner uninstall --yes` (keeps `ocserv`, accounts, configuration, and confirmed tuning; checks whether systemd recovery units still reference the binary)
+```sh
+sudo ocserv-tuner transaction status --json
+sudo ocserv-tuner confirm <tx-id>
+```
 
-## Commands
+To undo at any time during the window, run `sudo ocserv-tuner rollback`. If your connection drops, the timer reverts automatically.
 
-- **Inspect**: `status`, `diagnose` (`--quick`, `--watch`, `--module ocserv|host|transport|queue`, `--replay`, `--json`, `--redact`)
-- **Plan and apply**: `plan`, `apply` (`--mode auto|balanced|throughput|latency|stability`, `--recommended`, `--dedicated-host`, `--set key=value`, `--exclude`, `--policy`, `--dry-run`, `--temporary`)
-- **Transactions and recovery**: `confirm`, `transaction status|extend`, `rollback`, `restore`, `recover`, `snapshot list|create|show|diff`, `history`, `drift`
-- **Maintenance**: `version`, `update`, `uninstall`
+> [!TIP]
+> Add `--temporary` to try changes without persisting them. Temporary trials cannot be confirmed and always revert on rollback or timer expiry.
 
-## Build from source
+## Command Reference
 
-Install Make and the Go version in [go.mod](go.mod), then run:
+| Group | Commands | What they do |
+| --- | --- | --- |
+| Inspect | `status`, `diagnose` | Check host, interfaces, and `ocserv` state (`--quick`, `--watch`, `--module`, `--check dtls`, `--format`, `--redact`) |
+| Plan & Apply | `plan`, `apply` | Compute or apply tuning (`--mode`, `--recommended`, `--dedicated-host`, `--set`, `--exclude`, `--policy`, `--dry-run`, `--temporary`) |
+| Transactions | `confirm`, `rollback`, `restore`, `recover`, `transaction`, `snapshot`, `history`, `drift` | Confirm, extend, revert, restore baseline, inspect snapshots, and check drift (supports leading or trailing `--json`) |
+| Maintenance | `version`, `update`, `uninstall` | Print version, verify and self-update, or uninstall the CLI (keeps `ocserv`, accounts, and confirmed tuning) |
+
+## Further Reading
+
+- [Tuning Guide](docs/tuning.md) (zh-CN): modes, managed parameters, memory budgets, per-user `no-udp` + BBR, and offline replay.
+- [Recovery](docs/recovery.md) (zh-CN): systemd recovery units, transaction lifecycle, troubleshooting, and exit codes.
+- [Maintaining](MAINTAINING.md) (zh-CN): building from source, checks, packaging, and release steps.
+
+## Build from Source
+
+Install Make and the Go version specified in [go.mod](go.mod):
 
 ```sh
 make check
 make build
 ```
 
-Find the binary at `build/ocserv-tuner`. Use `make build GOARCH=arm64` to cross-compile for ARM64. See [Maintaining](MAINTAINING.md) for packaging and signing.
+The binary is written to `build/ocserv-tuner`. Cross-compile for ARM64 with `make build GOARCH=arm64`. Licensed under [Apache-2.0](LICENSE).
