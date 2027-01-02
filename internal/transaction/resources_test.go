@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/network"
 	"github.com/GentleKingson/ocserv-tuner/internal/tuning"
@@ -577,41 +576,6 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 		if err := adapter.Execute(ctx, en, Undo); err != nil {
 			t.Fatal("undo with plain-text CAKE classes:", err)
 		}
-		classes = `[{"class":"cake","handle":"7f01:17e","parent":"7f01:"}]`
-		// A process can die on either side of the kernel's acknowledgement.
-		for _, changed := range []bool{false, true} {
-			store := testStore(t)
-			store.Runtime = fakeRuntime("")
-			store.Runtime.Prepare = adapter.Prepare
-			store.Runtime.Execute = adapter.Execute
-			plan := trialPlan()
-			trial.Activation, trial.Risk = "runtime", "high"
-			plan.Operations = []tuning.Operation{trial}
-			plan.Intent = tuning.Intent{AdaptiveFloor: 128000, Set: map[string]string{"qdisc": trial.Target}, Module: "queue", Device: "vpns0", Dedicated: true, Egress: 3000000}
-			plan.Digest = plan.Hash()
-			id, err := store.Apply(ctx, plan, Options{Authorized: true, AlternateAccess: true, Temporary: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := store.AdjustCAKE(ctx, id, 2400008); !errors.Is(err, ErrAuthorization) {
-				t.Fatal(err)
-			}
-			store.Runtime.Execute = func(ctx context.Context, entry Entry, phase Phase) error {
-				if phase == Trial {
-					if changed {
-						queue = strings.Replace(cake, "300000", "150000", 1)
-					}
-					return context.DeadlineExceeded
-				}
-				return adapter.Execute(ctx, entry, phase)
-			}
-			if err := store.AdjustCAKE(ctx, id, 1200000); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatal(err)
-			}
-			if err := store.Recover(ctx, id); err != nil || queue != codel {
-				t.Fatal(changed, queue, err)
-			}
-		}
 	})
 	t.Run("NegotiatedMTU", func(t *testing.T) {
 		defer func() { queue, fail = codel, false }()
@@ -692,55 +656,6 @@ func TestTunnelQueueRoundTrip(t *testing.T) {
 		fixtureFile(t, defaultPath, "fq_codel")
 		if err := a.Execute(ctx, en, Undo); err != nil || writes != before+1 || queue != strings.Replace(codel, "1334", "1400", 1) || en.Queue.MTU != 1334 || en.Desired.MTU != 1334 {
 			t.Fatal("failed to restore at current MTU", err, queue)
-		}
-	})
-	t.Run("FQAutoFinalSend", func(t *testing.T) {
-		guarded := a
-		intent := tuning.Intent{Mode: tuning.Latency, Device: q.Device, Dedicated: true, QueuePeak: 1, ActiveFlows: 1, Egress: 250000000,
-			Baseline: tuning.FQBaseline{Identity: q.Identity, MTU: 1334, Flows: 1, Pressure: true, LoadedMS: 100, CongestedRounds: 2, Rounds: 2, BPS: 230000000, RTT: time.Millisecond, Source: "10.78.0.1", Peer: "10.78.0.2", Collected: time.Now()}}
-		auto := op
-		auto.FlowLimit = 100
-		trial, err := a.Prepare(ctx, auto, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		trial.fqTrial = &intent
-		reads, routes := 0, 0
-		guarded.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			if name == "tc" && args[1] == "-d" {
-				reads++
-			}
-			if name == "ip" && args[1] == "route" {
-				routes++
-				if reads != 2 {
-					t.Fatal("route checked before last queue read", reads)
-				}
-				if routes == 1 {
-					intent.Baseline.Collected = time.Now().Add(-6 * time.Minute)
-				}
-				return []byte(`[{"dev":"vpns0"}]`), nil
-			}
-			return a.Run(ctx, name, args...)
-		}
-		previous := writes
-		if err := guarded.Execute(ctx, trial, Trial); !errors.Is(err, ErrDrift) || routes != 1 || writes != previous {
-			t.Fatal(err, routes, writes)
-		}
-		reads = 0
-		intent.Baseline.Collected = time.Now()
-		guarded.sendQueue = func(ctx context.Context, msg []byte) error {
-			if deadline, ok := ctx.Deadline(); !ok || deadline.After(intent.Baseline.Expires()) {
-				t.Fatal("unbounded trial")
-			}
-			return a.sendQueue(ctx, msg)
-		}
-		if err := guarded.Execute(ctx, trial, Trial); err != nil {
-			t.Fatal(err)
-		}
-		guarded.sendQueue = a.sendQueue
-		intent.Baseline.Collected = time.Now().Add(-6 * time.Minute)
-		if err := guarded.Execute(ctx, trial, Undo); err != nil || routes != 2 || queue != codel {
-			t.Fatal(err, routes, queue)
 		}
 	})
 	for _, scenario := range []string{"LostDeleteACK", "Disconnected"} {

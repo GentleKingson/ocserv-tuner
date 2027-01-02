@@ -48,21 +48,25 @@ func ceil(num, den []uint64) (uint64, error) {
 	}
 	return a.Uint64(), nil
 }
+
 func BDP(bps, flows uint64, rtt time.Duration) (uint64, error) {
 	if rtt <= 0 {
 		return 0, errRange
 	}
 	return ceil([]uint64{bps, uint64(rtt)}, []uint64{flows, 8e9})
 }
+
 func TCP(bps, flows uint64, rtt time.Duration, mode Mode) (uint64, error) {
 	if rtt <= 0 {
 		return 0, errRange
 	}
 	return ceil([]uint64{bps, uint64(rtt), strategies[mode].tcpHalves}, []uint64{flows, 16e9})
 }
+
 func UDP(peak uint64, mode Mode) (uint64, error) {
 	return ceil([]uint64{peak, strategies[mode].udpMS}, []uint64{8000})
 }
+
 func Packets(bps uint64, mtu int, mode Mode) (int, error) {
 	if mtu <= 0 || mtu > 65535 {
 		return 0, errRange
@@ -73,16 +77,4 @@ func Packets(bps uint64, mtu int, mode Mode) (int, error) {
 		return 0, err
 	}
 	return int(min(s.maxPackets, max(n, s.minPackets))), nil
-}
-
-// FQRate divides the chosen aggregate budget into whole bytes per second.
-func FQRate(capacity, flows uint64) (uint64, error) {
-	if flows == 0 {
-		return 0, errRange
-	}
-	rate := capacity / flows &^ 7
-	if rate == 0 || rate >= 34359738360 {
-		return 0, errRange
-	}
-	return rate, nil
 }

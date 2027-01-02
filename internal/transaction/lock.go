@@ -72,9 +72,6 @@ func (s *Store) Claim(kind string) (ID, error) {
 		if e := s.packageReady(); e != nil {
 			return e
 		}
-		if e := s.autoIdle(); e != nil {
-			return e
-		}
 		if current, e := s.Active(); e != nil {
 			return e
 		} else if current.ID != "" {

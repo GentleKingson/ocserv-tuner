@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
@@ -24,7 +23,7 @@ type Operation struct {
 	Activation string   `json:"activation"`
 	Risk       string   `json:"risk"`
 	Recovery   string   `json:"recovery"`
-	FlowLimit  uint64   `json:"flow_limit,omitempty"`
+	FlowLimit  uint64   `json:"flow_limit,omitempty"` // legacy persisted snapshot/plan compatibility
 }
 
 func (op Operation) Identity() string {
@@ -90,21 +89,6 @@ func Build(s system.Snapshot, f []diagnose.Finding, u Intent) (Plan, error) {
 		p.Instances = append(p.Instances, strings.Join([]string{i.Service, i.Config, i.Running, i.Installed}, "|"))
 	}
 	slices.Sort(p.Instances)
-	if u.Set["qdisc"] == "fq-auto" {
-		b := u.Baseline
-		if u.Mode == Auto && p.Mode == Balanced && b.Reason == "" {
-			switch {
-			case b.PersistentPressure() && b.Pressure && b.Overflow >= .005:
-				p.Mode = Stability
-			case b.PersistentPressure() && b.LoadedMS >= 15:
-				p.Mode = Latency
-			case b.RTT >= 50*time.Millisecond && b.BPS < .75*float64(u.fqCapacity()):
-				p.Mode = Throughput
-			}
-		}
-		// The last check at the netlink send must use the same resolved mode.
-		p.Intent.Mode = p.Mode
-	}
 	u.Mode = p.Mode
 	p.Budget = budget(s, u)
 	ds, e := Propose(s, f, u)
@@ -117,10 +101,7 @@ func Build(s system.Snapshot, f []diagnose.Finding, u Intent) (Plan, error) {
 	seen := map[string]string{}
 	for _, d := range ds {
 		sp, _ := Lookup(d.Key)
-		op := Operation{"", sp.Kind, d.Key, d.Scope, d.Before, d.Target, d.DependsOn, d.Activation, d.Risk, d.Recovery, 0}
-		if u.Set[d.Key] == "fq-auto" {
-			op.FlowLimit = u.flowLimit(op)
-		}
+		op := Operation{Kind: sp.Kind, Key: d.Key, Scope: d.Scope, Before: d.Before, Target: d.Target, DependsOn: d.DependsOn, Activation: d.Activation, Risk: d.Risk, Recovery: d.Recovery}
 		if d.State == "change" || d.State == "recommend" {
 			if prev, ok := seen[op.Identity()]; ok {
 				if prev != d.Candidate {
@@ -147,9 +128,13 @@ func Build(s system.Snapshot, f []diagnose.Finding, u Intent) (Plan, error) {
 					d.Reason = fmt.Sprintf("peak %d bytes exceeds remaining budget %d bytes", d.Cost.Peak, p.Budget-p.Cost.Peak)
 				}
 				d.Target = d.Before
+			} else if d.State == "recommend" && u.ApplyRecommended {
+				d.State = "change"
+				d.Target = d.Candidate
+				op.Target = d.Candidate
 			}
 		}
-		if d.Explicit && d.State != "change" && d.State != "keep" && !(d.Key == "qdisc" && u.Set[d.Key] == "fq-auto") {
+		if d.Explicit && d.State != "change" && d.State != "keep" {
 			return p, fmt.Errorf("%s: %s", d.Key, d.Reason)
 		}
 		if d.State == "change" {

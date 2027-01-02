@@ -136,37 +136,10 @@ check_vpn() {
     stop c1
     stop c3
 }
-probe_session() {
-    local ip=$1 iface=$2 path=$3 endpoint pid
-    local flags=()
-    if [[ $path == A ]]; then flags+=(--direct); fi
-    "$bin/ocserv-tuner" benchmark serve --path "$path" --bind "$ip" --reports "$work/reports" \
-        --credential-file "$work/$path.pair" --yes --json "${flags[@]}" >"$path.server" 2>"$path.endpoint" &
-    pid=$!
-    for _ in {1..30}; do
-        if grep -q '^Listening ' "$path.endpoint"; then break; fi
-        kill -0 "$pid"
-        sleep 1
-    done
-    endpoint=$(awk '/^Listening /{print $2}' "$path.endpoint")
-    [[ $endpoint == "$ip":* ]]
-    if [[ $path == B ]]; then flags+=(--outer DTLS); fi
-    client c1 "$bin/ocserv-tuner-client" connect "$endpoint" --credential-file "$work/$path.pair" \
-        --interface "$iface" --samples 5 --yes "${flags[@]}" >"$path.client"
-    wait "$pid"
-    python3 - "$path" <<'PY'
-import json, sys
-path = sys.argv[1]
-a, b = [json.load(open(path + suffix)) for suffix in ('.client', '.server')]
-if a['Path'] != path or not a['Complete'] or a['BPS'] <= 0 or b['data']['Before']['BPS'] != a['BPS']:
-    sys.exit('incomplete or inconsistent benchmark')
-print(path, a['BPS'], 'bps')
-PY
-}
 check_vpn
 start c1 dtls
 ip -n c1 route get "$server" | grep 'dev eth0'
 ip -n c1 route get 10.78.0.1 | grep 'dev tun0'
-probe_session "$server" eth0 A
-probe_session 10.78.0.1 tun0 B
+"$bin/ocserv-tuner" diagnose --quick --config "$work/ocserv.conf" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d["status"]!="success" or not d["data"]["snapshot"]["instances"])'
+"$bin/ocserv-tuner" plan --quick --config "$work/ocserv.conf" --mode balanced --json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d["status"]!="success" or not d["data"]["digest"])'
 stop c1

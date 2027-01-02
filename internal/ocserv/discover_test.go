@@ -60,9 +60,9 @@ func TestDiscoverUnits(t *testing.T) {
 	}
 	got, e = Discover(t.Context(), Options{Root: root, Config: "/custom", Units: []Unit{
 		{Service: "ocserv.service", Args: []string{"ocserv", "-c", "/other"}},
-		{Service: "ocserv-tuner-autotune.service", Args: []string{"/usr/local/sbin/ocserv-tuner", "autotune", "run"}},
+		{Service: "ocserv-tuner-qdisc.service", Args: []string{"/usr/local/sbin/ocserv-tuner", "recover", "--queue"}},
 	}})
-	if e != nil || len(got) != 1 || len(got[0].Candidates) < 2 || !TunerUnit("ocserv-tuner-autotune.service") {
+	if e != nil || len(got) != 1 || len(got[0].Candidates) < 2 || !TunerUnit("ocserv-tuner-qdisc.service") {
 		t.Fatal(got, e)
 	}
 }

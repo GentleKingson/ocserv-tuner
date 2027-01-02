@@ -2,48 +2,25 @@ package main
 
 import (
 	"archive/tar"
-	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
-	"github.com/GentleKingson/ocserv-tuner/internal/installer"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"github.com/GentleKingson/ocserv-tuner/internal/installer"
 )
 
-func pack(name, version string, p installer.Platform) ([]byte, error) {
-	binary := "ocserv-tuner"
-	if p.Role == "client" {
-		binary += "-client"
-	}
-	file := binary + "-" + p.OS + "-" + p.Arch
-	if p.OS == "windows" {
-		binary += ".exe"
-		file += ".exe"
-	}
+func pack(version string, p installer.Platform) ([]byte, error) {
+	file := "ocserv-tuner-" + p.OS + "-" + p.Arch
 	raw, e := os.ReadFile(filepath.Join("build", file))
 	if e != nil {
 		return nil, e
 	}
 	var buf bytes.Buffer
-	if strings.HasSuffix(name, ".zip") {
-		z := zip.NewWriter(&buf)
-		w, e := z.Create(binary)
-		if e != nil {
-			return nil, e
-		}
-		if _, e = w.Write(raw); e != nil {
-			return nil, e
-		}
-		if e = z.Close(); e != nil {
-			return nil, e
-		}
-		return buf.Bytes(), nil
-	}
 	gz := gzip.NewWriter(&buf)
 	t := tar.NewWriter(gz)
 	add := func(path string, data []byte, mode int64) error {
@@ -53,25 +30,23 @@ func pack(name, version string, p installer.Platform) ([]byte, error) {
 		_, e := t.Write(data)
 		return e
 	}
-	if e = add(binary, raw, 0755); e != nil {
+	if e = add("ocserv-tuner", raw, 0755); e != nil {
 		return nil, e
 	}
-	if p.Role == "server" {
-		if e = add("SCHEMA", []byte("1 "+version+" linux "+p.Arch+"\n"), 0644); e != nil {
+	if e = add("SCHEMA", []byte("1 "+version+" linux "+p.Arch+"\n"), 0644); e != nil {
+		return nil, e
+	}
+	paths, e := filepath.Glob("packaging/systemd/*.service")
+	if e != nil || len(paths) != 3 {
+		return nil, fmt.Errorf("missing server units")
+	}
+	for _, path := range paths {
+		b, e := os.ReadFile(path)
+		if e != nil {
 			return nil, e
 		}
-		paths, e := filepath.Glob("packaging/systemd/*.service")
-		if e != nil || len(paths) != 4 {
-			return nil, fmt.Errorf("missing server units")
-		}
-		for _, path := range paths {
-			b, e := os.ReadFile(path)
-			if e != nil {
-				return nil, e
-			}
-			if e = add(filepath.Base(path), b, 0644); e != nil {
-				return nil, e
-			}
+		if e = add(filepath.Base(path), b, 0644); e != nil {
+			return nil, e
 		}
 	}
 	if e = t.Close(); e != nil {
@@ -82,6 +57,7 @@ func pack(name, version string, p installer.Platform) ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
+
 func build(version string) error {
 	if e := os.MkdirAll("dist", 0755); e != nil {
 		return e
@@ -90,7 +66,7 @@ func build(version string) error {
 	servers := map[string][]byte{}
 	seen := map[string]bool{}
 	for _, p := range installer.Platforms {
-		name, e := installer.AssetName(version, p.Role, p.OS, p.Arch)
+		name, e := installer.AssetName(version, p.OS, p.Arch)
 		if e != nil {
 			return e
 		}
@@ -98,19 +74,17 @@ func build(version string) error {
 			return fmt.Errorf("duplicate asset")
 		}
 		seen[name] = true
-		data, e := pack(name, version, p)
+		data, e := pack(version, p)
 		if e != nil {
 			return e
 		}
 		if e = os.WriteFile(filepath.Join("dist", name), data, 0644); e != nil {
 			return e
 		}
-		if p.Role == "server" {
-			servers[name] = data
-		}
+		servers[name] = data
 		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(data), name)
 	}
-	if len(seen) != 7 || len(servers) != 2 {
+	if len(seen) != 2 || len(servers) != 2 {
 		return fmt.Errorf("incomplete matrix")
 	}
 	pub, key, e := ed25519.GenerateKey(rand.Reader)
@@ -130,6 +104,7 @@ func build(version string) error {
 	fmt.Println("Verified both server archives and rejected modified copies")
 	return os.WriteFile("dist/SHA256SUMS", sums.Bytes(), 0644)
 }
+
 func main() {
 	if len(os.Args) != 2 {
 		panic("expected version")

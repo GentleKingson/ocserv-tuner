@@ -56,8 +56,8 @@ func TestDiagnosticOutput(t *testing.T) {
 
 func TestMenu(t *testing.T) {
 	var out bytes.Buffer
-	cmd, check, err := menu(strings.NewReader("3\n10\n"), &out, true)
-	if err != nil || cmd != "diagnose" || check != "dtls" || !strings.Contains(out.String(), "12") {
+	cmd, check, err := menu(strings.NewReader("3\n7\n"), &out, true)
+	if err != nil || cmd != "diagnose" || check != "dtls" || !strings.Contains(out.String(), "9") {
 		t.Fatal(cmd, check, out.String())
 	}
 }

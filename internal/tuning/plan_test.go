@@ -113,16 +113,6 @@ func TestQueueRateBound(t *testing.T) {
 		}
 	}
 	u.Set["qdisc"] = "cake 2400000"
-	for _, floor := range []uint64{128001, 2400000, 2500000} {
-		u.AdaptiveFloor = floor
-		if _, err := Build(s, nil, u); err == nil {
-			t.Fatal("invalid adaptive floor", floor)
-		}
-	}
-	u.AdaptiveFloor = 128000
-	if p, err := Build(s, nil, u); err != nil || len(p.Operations) != 1 || p.Operations[0].Target != "cake 2400000" {
-		t.Fatal(p.Operations, err)
-	}
 	s.Interfaces[0].Qdisc = "fq"
 	if _, err := Build(s, nil, u); err == nil {
 		t.Fatal("replaced existing fq")

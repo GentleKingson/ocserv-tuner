@@ -50,37 +50,10 @@ jobs:
               sys.exit("unexpected replay plan")
           PY
           build/ocserv-tuner plan --quick --json | python3 -c 'import json,sys; sys.exit(bool(json.load(sys.stdin)["data"]["operations"]))'
-  clients:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2022]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Start client and check loopback pairing
-        shell: bash
-        run: |
-          go build ./cmd/ocserv-tuner-client
-          rc=0
-          ./ocserv-tuner-client 2>usage.txt || rc=$?
-          test "$rc" -eq 2
-          grep -q '^connect IP:PORT ' usage.txt
-          go test -count=1 -timeout 30s -run '^TestNativePair$' ./internal/cli/client
-      - if: env.FULL_CHECKS == 'true'
-        run: go test -count=1 -timeout 120s ./internal/cli/client ./internal/benchmark
-      - if: env.FULL_CHECKS == 'true'
-        run: go test -count=1 -timeout 60s ./internal/system -run TestSplitRoute
       - if: env.FULL_CHECKS == 'true' && matrix.os == 'ubuntu-24.04'
         run: make dist
   release:
-    needs: [server, clients]
+    needs: [server]
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'GentleKingson/ocserv-tuner'
     runs-on: ubuntu-24.04
     environment: release
@@ -106,7 +79,7 @@ jobs:
           openssl pkey -in "$RUNNER_TEMP/public.pem" -pubin -noout -text | grep -qi ed25519
           make dist VERSION="$GITHUB_REF_NAME"
           cd dist
-          test "$(wc -l <SHA256SUMS)" -eq 7
+          test "$(wc -l <SHA256SUMS)" -eq 2
           sha256sum -c SHA256SUMS
       - name: Sign and verify exact manifest
         env:
@@ -126,11 +99,11 @@ jobs:
             echo "Release or draft already exists, review it manually" >&2
             exit 1
           fi
-          gh release create "$tag" --verify-tag --draft --generate-notes dist/*.tar.gz dist/*.zip dist/SHA256SUMS dist/SHA256SUMS.sig
+          gh release create "$tag" --verify-tag --draft --generate-notes dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig
           gh release download "$tag" -D "$RUNNER_TEMP/received"
           cd "$RUNNER_TEMP/received"
-          test "$(find . -type f | wc -l)" -eq 9
+          test "$(find . -type f | wc -l)" -eq 4
           cmp SHA256SUMS "$GITHUB_WORKSPACE/dist/SHA256SUMS"
           sha256sum -c SHA256SUMS
-          openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/public.pem" -in SHA256SUMS -sigfile SHA256SUMS.sig
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public.pem" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

@@ -3,10 +3,6 @@ package diagnose
 type rule struct{ layer, impact, exclude, action, verify string }
 
 var rules = map[string]rule{
-	"CLI-001": {"client", "vpn_bypass", "split_policy", "inspect_route", "check_source"},
-	"NET-001": {"path", "large_packet_loss", "dns_or_target", "probe_mtu", "repeat_sizes"},
-	"DNS-001": {"business", "dns_failure", "target_failure", "inspect_dns", "compare_ip"},
-	"QDS-001": {"queue", "loaded_latency", "upstream_queue", "inspect_qdisc", "repeat_load"},
 	"OCS-001": {"ocserv", "dtls_unavailable", "client_policy", "inspect_udp", "check_new_session"},
 	"CFG-001": {"ocserv", "config_conflict", "different_instance", "select_instance", "check_process"},
 	"CFG-002": {"ocserv", "mtu_requires_dpd", "scope_override", "inspect_dpd", "check_config"},

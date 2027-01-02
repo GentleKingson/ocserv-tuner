@@ -9,7 +9,15 @@ import (
 )
 
 var symptoms = []struct{ key, en, zh string }{
-	{"download", "Slow downloads", "下载慢"}, {"upload", "Slow uploads", "上传慢"}, {"latency", "High latency", "交互卡顿"}, {"load", "Slow under load", "满载延迟"}, {"drop", "Disconnects", "断流"}, {"sleep", "Failure after sleep", "锁屏失联"}, {"sites", "Some sites fail", "部分网站异常"}, {"offline", "No Internet", "无法上网"}, {"users", "Multi-user slowdown", "多人争用"}, {"dtls", "DTLS unavailable", "DTLS 异常"}, {"peak", "Peak hours", "晚高峰"}, {"all", "All checks", "全面检查"},
+	{"download", "Slow downloads", "下载慢"},
+	{"upload", "Slow uploads", "上传慢"},
+	{"latency", "High latency", "交互卡顿"},
+	{"load", "Slow under load", "满载延迟"},
+	{"drop", "Disconnects", "断流"},
+	{"users", "Multi-user slowdown", "多人争用"},
+	{"dtls", "DTLS unavailable", "DTLS 异常"},
+	{"peak", "Peak hours", "晚高峰"},
+	{"all", "All checks", "全面检查"},
 }
 
 func menu(in io.Reader, out io.Writer, zh bool) (string, string, error) {

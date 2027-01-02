@@ -7,18 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"runtime"
 	"strings"
 	"time"
 )
 
-const upstream = "GentleKingson/ocserv-pkg"
 const maxAsset = 128 << 20
-
-type Artifact struct{ Name, Version, SHA256, Tag, Channel string }
-
-var tagRE = regexp.MustCompile("^([0-9]+[.][0-9]+[.][0-9]+)(-([1-9][0-9]*))?$")
 
 func digest(name string, sums io.Reader) (string, error) {
 	raw, e := io.ReadAll(io.LimitReader(sums, 1<<20+1))
@@ -46,21 +39,7 @@ func digest(name string, sums io.Reader) (string, error) {
 	}
 	return hash, nil
 }
-func Resolve(tag, target, arch string, sums io.Reader) (Artifact, error) {
-	m := tagRE.FindStringSubmatch(tag)
-	if m == nil || (arch != "amd64" && arch != "arm64") || !regexp.MustCompile("^(deb12|deb13|ubuntu(22|24|26)[.]04)$").MatchString(target) {
-		return Artifact{}, fmt.Errorf("unsupported tag or platform")
-	}
-	rev := m[3]
-	if rev == "" {
-		rev = "1"
-	}
-	base := m[1] + "-" + rev
-	a := Artifact{Name: "ocserv_" + base + "." + target + "_" + arch + ".deb", Version: base + "~" + target, Tag: tag, Channel: "ocserv-pkg"}
-	var e error
-	a.SHA256, e = digest(a.Name, sums)
-	return a, e
-}
+
 func fetch(ctx context.Context, url string, limit int64) ([]byte, error) {
 	req, e := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if e != nil {
@@ -89,6 +68,7 @@ func fetch(ctx context.Context, url string, limit int64) ([]byte, error) {
 	}
 	return b, nil
 }
+
 func latest(ctx context.Context, repo string) (string, error) {
 	b, e := fetch(ctx, "https://api.github.com/repos/"+repo+"/releases/latest", 1<<20)
 	if e != nil {
@@ -103,23 +83,7 @@ func latest(ctx context.Context, repo string) (string, error) {
 	}
 	return r.Tag, nil
 }
+
 func download(ctx context.Context, repo, tag, name string, limit int64) ([]byte, error) {
 	return fetch(ctx, "https://github.com/"+repo+"/releases/download/"+tag+"/"+name, limit)
-}
-func Published(ctx context.Context, tag, target string) (Artifact, error) {
-	var e error
-	if tag == "" || tag == "latest" {
-		tag, e = latest(ctx, upstream)
-		if e != nil {
-			return Artifact{}, e
-		}
-	}
-	if !tagRE.MatchString(tag) {
-		return Artifact{}, fmt.Errorf("invalid release tag")
-	}
-	b, e := download(ctx, upstream, tag, "SHA256SUMS", 1<<20)
-	if e != nil {
-		return Artifact{}, e
-	}
-	return Resolve(tag, target, runtime.GOARCH, strings.NewReader(string(b)))
 }

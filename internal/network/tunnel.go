@@ -1,11 +1,7 @@
 package network
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
-	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,25 +9,6 @@ import (
 
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 )
-
-// TunnelLink binds a benchmark to a link lifetime without requiring a writable qdisc.
-// Planning separately verifies the TUN type and recoverable tc options.
-func TunnelLink(device string) (int, string, error) {
-	link, err := net.InterfaceByName(device)
-	if err != nil {
-		return 0, "", err
-	}
-	identity, err := tunnelIdentity("/", link.Name, link.Index)
-	return link.Index, identity, err
-}
-
-// TunnelIdentityAt checks the link lifetime without spawning ip or tc.
-func TunnelIdentityAt(root, dev string, index int) (string, error) {
-	if filepath.Base(dev) != dev || dev == "." || dev == ".." || dev == "/" || index <= 0 {
-		return "", fmt.Errorf("invalid tunnel")
-	}
-	return tunnelIdentity(root, dev, index)
-}
 
 func tunnelIdentity(root, dev string, index int) (string, error) {
 	ns, err := os.Readlink(filepath.Join(root, "proc/self/ns/net"))
@@ -74,16 +51,4 @@ func defaultCodel(mtu uint64) map[string]uint64 {
 		"limit": 10240, "flows": 1024, "quantum": mtu, "target": 4999,
 		"interval": 99999, "memory_limit": 33554432, "ecn": 1, "drop_batch": 64,
 	}
-}
-
-func RouteMatches(ctx context.Context, run system.Command, device, source, peer string) bool {
-	if _, err := netip.ParseAddr(peer); err != nil {
-		return false
-	}
-	if _, err := netip.ParseAddr(source); err != nil {
-		return false
-	}
-	raw, err := run(ctx, "ip", "-j", "route", "get", peer, "from", source)
-	var routes []struct{ Dev string }
-	return err == nil && json.Unmarshal(raw, &routes) == nil && len(routes) == 1 && routes[0].Dev == device
 }

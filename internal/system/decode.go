@@ -66,11 +66,6 @@ func Decode(r io.Reader) (Snapshot, error) {
 			return s, fmt.Errorf("invalid interface")
 		}
 	}
-	for _, p := range s.Paths {
-		if !validMap(p.Metrics) {
-			return s, fmt.Errorf("invalid path")
-		}
-	}
 	for _, i := range s.Instances {
 		if !validMap(i.Checks) {
 			return s, fmt.Errorf("invalid instance observation")

@@ -175,9 +175,6 @@ func (t txFlags) dispatch(ctx context.Context, cmd string, args []string, s *tra
 			return t.restore(ctx, s, last.ID, false)
 		}
 		if id == "" && cmd == "recover" && len(args) == 0 {
-			if t.boot && s.Root == transaction.DefaultRoot {
-				return env, s.RecoverAuto(ctx)
-			}
 			return env, nil
 		}
 		if id == "" || len(args) > 0 && arg(0) != string(id) {
@@ -315,9 +312,6 @@ func (t txFlags) run(ctx context.Context, cmd string, args []string, pf planFlag
 	}
 	s.Runtime = transaction.Adapter{Root: "/", Run: system.Exec, AllowRestart: t.opts.AllowRestart || cmd == "confirm", Boot: r.ID != "" && r.Boot != transaction.BootID()}.Runtime()
 	if cmd == "apply" {
-		if p.Intent.AdaptiveFloor != 0 {
-			return adaptiveTrial(ctx, s, p, t.opts, stderr)
-		}
 		return startPlan(ctx, s, p, t.opts)
 	}
 	return t.dispatch(ctx, cmd, args, s)

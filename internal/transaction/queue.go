@@ -66,7 +66,7 @@ func (a Adapter) queue(ctx context.Context, op tuning.Operation, persistent bool
 			next.Options = maps.Clone(q.Options)
 			delete(next.Options, "maxrate")
 		} else if next.Kind == "fq" {
-			next.Options = map[string]uint64{"limit": 10000, "flow_limit": max(100, op.FlowLimit), "quantum": 2 * q.MTU, "initial_quantum": 10 * q.MTU}
+			next.Options = map[string]uint64{"limit": 10000, "flow_limit": 100, "quantum": 2 * q.MTU, "initial_quantum": 10 * q.MTU}
 		}
 		if q.Handle == "0:" {
 			next.Handle = "7f01:"
@@ -153,21 +153,11 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 	if e != nil {
 		return e
 	}
-	// A connection-prepared CAKE root outlives MTU negotiation. Compare at
-	// today's MTU without changing the journal's original implicit image.
-	if en.AutoStage == "prepared" && (phase == Verify || phase == Trial) {
-		before, desired := *en.Queue, *en.Desired
-		before.MTU, desired.MTU = q.MTU, q.MTU
-		en.Queue, en.Desired = &before, &desired
-	}
 	// Ordinary trials may only follow a renegotiated MTU during Undo.
 	explicit := en.Queue.Kind == "fq" && en.Queue.Handle != "" && en.Queue.Handle != "0:" && en.Queue.Handle == en.Desired.Handle
 	if phase == Undo && en.Queue.Tunnel && (en.Desired.Kind == "fq" && (explicit || implicit) || en.Desired.Kind == "cake" && implicit) {
 		original, desired := *en.Queue, *en.Desired
 		original.MTU, desired.MTU = q.MTU, q.MTU
-		if desired.Kind == "cake" && (en.PreviousRate != 0 || en.PreviousUnlimited) && q.Options["bandwidth"] == en.PreviousRate {
-			desired.Options = map[string]uint64{"bandwidth": en.PreviousRate}
-		}
 		if implicit {
 			if _, err := network.Rebuild(*en.Queue); err != nil {
 				return err
@@ -197,26 +187,7 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 		if !q.Equal(*en.Queue) {
 			return ErrDrift
 		}
-		writeCtx := ctx
-		var check func() error
-		if intent := en.fqTrial; intent != nil {
-			if !q.Tunnel || q.MTU != intent.Baseline.MTU {
-				return ErrDrift
-			}
-			// The netlink send must also respect expiry during the final
-			// identity read and socket setup. Readback and Undo use their own contexts.
-			var cancel context.CancelFunc
-			writeCtx, cancel = context.WithDeadline(ctx, intent.Baseline.Expires())
-			defer cancel()
-			check = func() error {
-				b := intent.Baseline
-				if !network.RouteMatches(writeCtx, a.Run, q.Device, b.Source, b.Peer) || !intent.MatchesFQTrial(en.Operation) {
-					return ErrDrift
-				}
-				return nil
-			}
-		}
-		if e = a.sendQueue.SetQueueCheckedAt(writeCtx, a.Run, *en.Desired, &q, a.Root, check); e != nil {
+		if e = a.sendQueue.SetQueueCheckedAt(ctx, a.Run, *en.Desired, &q, a.Root, nil); e != nil {
 			return e
 		}
 		actual, e := network.ReadQueueAt(ctx, a.Run, q.Device, a.Root)
@@ -263,54 +234,6 @@ func (a Adapter) executeQueue(ctx context.Context, en Entry, phase Phase) error 
 		return ErrIntegrity
 	}
 	return nil
-}
-
-// AdjustCAKE changes only the rate of this transaction's verified trial root.
-// The journal always retains the original implicit root for crash recovery.
-func (s *Store) AdjustCAKE(ctx context.Context, id ID, rate uint64) error {
-	return s.exclusive(id, func() error {
-		if err := s.live(id, AwaitingConfirm); err != nil {
-			return err
-		}
-		p, err := s.Plan(id)
-		if err != nil {
-			return err
-		}
-		if p.Intent.AdaptiveFloor == 0 || rate < p.Intent.AdaptiveFloor || rate%8 != 0 || len(p.Operations) != 1 || rate > p.Intent.CAKECeiling() {
-			return ErrAuthorization
-		}
-		entries, err := s.Entries(id)
-		if err != nil {
-			return err
-		}
-		if len(entries) == 0 {
-			return ErrIntegrity
-		}
-		en := entries[len(entries)-1]
-		if en.Stage != "verified" || en.Queue == nil || !en.Queue.Tunnel || en.Queue.Handle != "0:" || en.Desired == nil || en.Desired.Kind != "cake" || en.Operation.Identity() != p.Operations[0].Identity() {
-			return ErrIntegrity
-		}
-		if err := s.Runtime.Execute(ctx, en, Verify); err != nil {
-			return err
-		}
-		before := en.Desired
-		next := *before
-		next.Options = map[string]uint64{"bandwidth": rate}
-		en.Stage, en.Desired, en.PreviousRate = "adjusting", &next, before.Options["bandwidth"]
-		if err := s.Record(id, en); err != nil {
-			return err
-		}
-		change := en
-		change.Queue = before
-		if err := s.live(id, AwaitingConfirm); err != nil {
-			return err
-		}
-		if err := s.Runtime.Execute(ctx, change, Trial); err != nil {
-			return err
-		}
-		en.Stage, en.PreviousRate = "verified", 0
-		return s.Record(id, en)
-	})
 }
 
 func (s *Store) ReapplyQueue(ctx context.Context) error {

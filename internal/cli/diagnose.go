@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
@@ -16,16 +15,19 @@ import (
 )
 
 var checks = map[string]string{
-	"download": "ocserv transport host queue path client", "upload": "client transport queue host ocserv path",
-	"latency": "path queue host transport", "load": "queue transport host", "drop": "ocserv path transport", "sleep": "ocserv client path",
-	"sites": "business path client", "offline": "business client ocserv", "users": "host transport queue ocserv",
-	"dtls": "ocserv", "peak": "host path queue transport", "all": "", "": "",
+	"download": "ocserv transport host queue",
+	"upload":   "transport queue host ocserv",
+	"latency":  "queue host transport",
+	"load":     "queue transport host",
+	"drop":     "ocserv transport",
+	"users":    "host transport queue ocserv",
+	"dtls":     "ocserv",
+	"peak":     "host queue transport",
+	"all":      "",
+	"":         "",
 }
 
 func Diagnose(ctx context.Context, o CollectOptions) (report.Envelope, error) {
-	return diagnoseWithPath(ctx, o, nil)
-}
-func diagnoseWithPath(ctx context.Context, o CollectOptions, path *system.Path) (report.Envelope, error) {
 	var s system.Snapshot
 	var err error
 	if o.Replay != "" {
@@ -35,8 +37,6 @@ func diagnoseWithPath(ctx context.Context, o CollectOptions, path *system.Path) 
 		}
 		defer f.Close()
 		s, err = system.Decode(f)
-	} else if path != nil && o.Root == "" && !system.SupportedServer {
-		s = system.Snapshot{Schema: 1, Start: time.Now().UTC(), End: time.Now().UTC()}
 	} else {
 		if o.Root == "" && !system.SupportedServer {
 			return report.Envelope{}, fmt.Errorf("live: linux/amd64 or linux/arm64; --replay FILE")
@@ -45,9 +45,6 @@ func diagnoseWithPath(ctx context.Context, o CollectOptions, path *system.Path) 
 	}
 	if err != nil {
 		return report.Envelope{}, err
-	}
-	if path != nil {
-		s.Paths = append(s.Paths, *path)
 	}
 	r := report.Result{Snapshot: s, Findings: []diagnose.Finding{}, Missing: []string{}}
 	layers := checks[o.Check]
@@ -76,9 +73,6 @@ func diagnoseWithPath(ctx context.Context, o CollectOptions, path *system.Path) 
 				r.Missing = append(r.Missing, k+"="+v.Status)
 			}
 		}
-	}
-	if len(s.Paths) == 0 {
-		r.Missing = append(r.Missing, "client/path/business")
 	}
 	if s.Host.Headroom.Status != "valid" {
 		r.Missing = append(r.Missing, "memory")

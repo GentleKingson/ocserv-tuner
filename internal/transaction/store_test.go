@@ -49,3 +49,37 @@ func TestSnapshotRetention(t *testing.T) {
 		t.Fatal("corruption")
 	}
 }
+
+func TestLegacyPersistedFields(t *testing.T) {
+	s, e := Open(filepath.Join(t.TempDir(), "store"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := tuning.Plan{
+		Schema: 1,
+		Intent: tuning.Intent{AdaptiveFloor: 1200000, ActiveFlows: 4},
+		Operations: []tuning.Operation{{
+			Kind: "qdisc", Key: "qdisc", Before: "fq_codel", Target: "fq maxrate 1000000", FlowLimit: 256,
+		}},
+	}
+	p.Digest = p.Hash()
+	id, e := s.Claim("apply")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := s.Prepare(id, p); e != nil {
+		t.Fatal(e)
+	}
+	if got, e := s.Plan(id); e != nil || got.Intent.AdaptiveFloor != 1200000 || got.Intent.ActiveFlows != 4 || got.Operations[0].FlowLimit != 256 {
+		t.Fatalf("failed to load legacy plan: %+v err=%v", got, e)
+	}
+	if e := s.Record(id, Entry{
+		AutoStage: "prepared", PreviousRate: 800000, PreviousUnlimited: true, Stage: "verified",
+	}); e != nil {
+		t.Fatal(e)
+	}
+	entries, e := s.Entries(id)
+	if e != nil || len(entries) != 1 || entries[0].AutoStage != "prepared" || entries[0].PreviousRate != 800000 || !entries[0].PreviousUnlimited {
+		t.Fatalf("failed to load legacy journal entry: %+v err=%v", entries, e)
+	}
+}

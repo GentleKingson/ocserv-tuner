@@ -163,3 +163,10 @@ func TestCommandCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDecodeLegacySnapshotWithPaths(t *testing.T) {
+	raw := `{"schema_version":1,"boot_id":"b","start":"2026-12-26T10:00:00Z","end":"2026-12-26T10:00:20Z","host":{"os":"Debian 13","kernel":"6.12","arch":"amd64","virtualization":{"status":"unknown"},"headroom_bytes":{"status":"unknown"},"effective_cpus":{"status":"unknown"},"gauges":{}},"interfaces":[],"routes":[],"namespace":"net","counters":{},"gauges":{},"capabilities":{},"instances":[],"paths":[{"name":"B","metrics":{}}],"deltas":{}}`
+	if _, err := Decode(strings.NewReader(raw)); err != nil {
+		t.Fatalf("legacy snapshot with paths rejected: %v", err)
+	}
+}

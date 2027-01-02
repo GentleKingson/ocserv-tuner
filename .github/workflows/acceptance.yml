@@ -7,11 +7,6 @@ on:
         type: choice
         options: [all, amd64, arm64]
         default: all
-      suite:
-        description: Real VPN, all packages, or one package distribution
-        type: choice
-        options: [all, vpn, packages, bookworm, trixie, jammy, noble, resolute]
-        default: all
 permissions:
   contents: read
 jobs:
@@ -20,10 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.architecture == 'all' && '["amd64","arm64"]' || format('["{0}"]', inputs.architecture)) }}
-        suite: >-
-          ${{ fromJSON(inputs.suite == 'all' && '["vpn","bookworm","trixie","jammy","noble","resolute"]' ||
-              inputs.suite == 'packages' && '["bookworm","trixie","jammy","noble","resolute"]' ||
-              format('["{0}"]', inputs.suite)) }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
@@ -43,18 +34,8 @@ jobs:
           test -c /dev/net/tun
           make build
           sudo apt-get update -o APT::Update::Error-Mode=any
-      - name: TCP, DTLS and paired benchmarks
-        if: matrix.suite == 'vpn'
+      - name: Server ocserv diagnostics and VPN smoke test
         run: |
-          CGO_ENABLED=0 go build -trimpath -o build/ocserv-tuner-client ./cmd/ocserv-tuner-client
           sudo systemctl mask --runtime ocserv.service ocserv.socket
           sudo apt-get install -y --no-install-recommends ocserv openconnect dnsmasq-base dnsutils tcpdump nftables iputils-ping
           sudo timeout 180 unshare -mnpf --kill-child --mount-proc bash tests/acceptance/vpn.sh "$(readlink /proc/self/ns/net)"
-      - name: Package lifecycle in systemd-nspawn
-        if: matrix.suite != 'vpn'
-        env:
-          DIST: ${{ matrix.suite }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sudo apt-get install -y --no-install-recommends systemd-container slirp4netns
-          bash tests/acceptance/test.sh

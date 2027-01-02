@@ -22,7 +22,7 @@ func sample() system.Snapshot {
 
 func TestModeEvidence(t *testing.T) {
 	s := sample()
-	f := []diagnose.Finding{{ID: "QDS-001", Confidence: "confirmed"}, {ID: "NAT-001", Confidence: "confirmed"}}
+	f := []diagnose.Finding{{ID: "TCP-001", Confidence: "confirmed"}, {ID: "CFG-002", Confidence: "confirmed"}}
 	if SelectMode(Auto, f) != Stability {
 		t.Fatal("mode")
 	}

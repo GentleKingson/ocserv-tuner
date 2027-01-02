@@ -43,10 +43,8 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		command, args = args[0], args[1:]
 	}
 	switch command {
-	case "autotune":
-		return autoCommand(ctx, args, out, stderr)
-	case "install", "upgrade", "migrate", "update", "uninstall":
-		return packageCommand(ctx, command, args, in, out, stderr)
+	case "update", "uninstall":
+		return maintenanceCommand(ctx, command, args, commonFlags{}, out, stderr)
 	}
 	fs := flag.NewFlagSet("ocserv-tuner", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -55,9 +53,6 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	machine := fs.Bool("json", false, "JSON")
 	help := fs.Bool("help", false, "help")
 	var o CollectOptions
-	var bo benchOptions
-	bo.bindFlags(fs)
-	deep := fs.Bool("deep", false, "active diagnostic")
 	var pf planFlags
 	pf.bind(fs)
 	var tf txFlags
@@ -97,9 +92,6 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		}
 	}
 	fail := func(code int, err error) int {
-		if *redact && (command == "benchmark" || *deep || bo.compare) {
-			err = fmt.Errorf("measurement failed (redacted)")
-		}
 		if *machine || *format == "json" || jsonRequested {
 			e := report.New(command, nil)
 			e.Status = "error"
@@ -112,10 +104,6 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		fmt.Fprintln(stderr, err)
 		return code
 	}
-	sub := ""
-	if command == "benchmark" && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		sub, args = args[0], args[1:]
-	}
 	if err := fs.Parse(args); err != nil && err != flag.ErrHelp {
 		return fail(Invalid, err)
 	} else if err == flag.ErrHelp {
@@ -124,6 +112,14 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	if command == "" && fs.NArg() > 0 {
 		command = fs.Arg(0)
 		rest := fs.Args()[1:]
+		if command == "update" || command == "uninstall" {
+			return maintenanceCommand(ctx, command, rest, commonFlags{
+				lang:    *lang,
+				config:  *config,
+				machine: *machine || *format == "json" || jsonRequested,
+				help:    *help,
+			}, out, stderr)
+		}
 		if command == "recover" {
 			rest = normalizeRecovery(rest)
 		}
@@ -133,10 +129,9 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 			*help = true
 		}
 	}
-	if fs.NArg() > 0 && !txCommand(command) && command != "benchmark" {
+	if fs.NArg() > 0 && !txCommand(command) {
 		return fail(Invalid, fmt.Errorf("unexpected argument %q", fs.Arg(0)))
 	}
-	pf.reports = bo.root
 	*machine = *machine || *format == "json"
 	if command == "recover" {
 		if o.Check != "" {
@@ -166,53 +161,6 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	}
 	if *machine {
 		*format = "json"
-	}
-	if !*help && bo.compare && (command == "benchmark" || command == "apply") {
-		if command == "benchmark" {
-			tf.opts.Temporary = true
-		}
-		env, e := bo.integrate(ctx, pf, o, tf.opts)
-		if e != nil {
-			return fail(transactionCode(env, e), e)
-		}
-		env.Command = command
-		if *redact {
-			env = shareBenchmark(env)
-		}
-		if e = outputTransaction(out, env, *machine); e != nil {
-			return Failure
-		}
-		return transactionCode(env, nil)
-	}
-	if !*help && command == "benchmark" {
-		bo.yes = tf.opts.Authorized
-		bo.mode = pf.mode
-		if bo.mode == "" {
-			bo.mode = "balanced"
-		}
-		if *deep && (!bo.yes || bo.target == "") {
-			return fail(Invalid, errArgs)
-		}
-		if !slices.Contains([]string{"", "serve", "show", "history", "compare", "export"}, sub) {
-			return fail(Invalid, errArgs)
-		}
-		env, e := bo.execute(ctx, sub, fs.Args())
-		if e != nil {
-			return fail(transactionCode(env, e), e)
-		}
-		env.Command = command
-		if *redact {
-			env = shareBenchmark(env)
-		}
-		if sub == "export" && !*machine {
-			_, e = fmt.Fprint(out, env.Data)
-		} else {
-			e = outputTransaction(out, env, *machine)
-		}
-		if e != nil {
-			return Failure
-		}
-		return OK
 	}
 	if command == "plan" || command == "apply" {
 		invalid := false
@@ -275,25 +223,13 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 				watchSet = true
 			}
 		})
-		if watchSet && o.Watch <= 0 || !known || !slices.Contains([]string{"", "ocserv", "queue", "client", "business", "transport", "host", "path"}, o.Module) || (*threshold != "" && diagnose.Rank(*threshold) == 0) || o.Watch < 0 || o.Watch > 0 && (o.Quick || command == "status" || o.Replay != "") || !slices.Contains([]string{"json", "text", "markdown"}, *format) {
+		if watchSet && o.Watch <= 0 || !known || !slices.Contains([]string{"", "ocserv", "queue", "transport", "host"}, o.Module) || (*threshold != "" && diagnose.Rank(*threshold) == 0) || o.Watch < 0 || o.Watch > 0 && (o.Quick || command == "status" || o.Replay != "") || !slices.Contains([]string{"json", "text", "markdown"}, *format) {
 			return fail(Invalid, fmt.Errorf("%s", msg(zh, "invalid diagnostic options", "诊断参数无效")))
 		}
 		if command == "status" {
 			o.Quick = true
 		}
-		var path *system.Path
-		if command == "diagnose" && *deep {
-			bo.yes = tf.opts.Authorized
-			if !bo.yes || bo.target == "" || bo.compare || fs.NArg() != 0 || o.Replay != "" {
-				return fail(Invalid, errArgs)
-			}
-			observed, err := bo.observe(ctx)
-			if err != nil {
-				return fail(transactionCode(report.Envelope{}, err), err)
-			}
-			path = &observed
-		}
-		e, err := diagnoseWithPath(ctx, o, path)
+		e, err := Diagnose(ctx, o)
 		if err != nil {
 			code := Failure
 			if errors.Is(err, os.ErrPermission) {
@@ -337,8 +273,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	var text string
 	switch {
 	case command == "" || *help:
-		text = msg(zh, "Usage", "用法") + "  ocserv-tuner {version|status|diagnose|plan|apply|confirm|transaction|rollback|restore|recover|snapshot|history|drift|benchmark|install|upgrade|migrate|update|uninstall} [--json] [--lang en|zh-CN]\n  diagnose [--quick | --watch 10m] [--check dtls] [--module host] [--fail-on high]\n  --config FILE --service UNIT --replay FILE --format text|json|markdown --redact\n  --tuner-config FILE --quiet --verbose --debug --non-interactive --no-color"
-		text += "\n  autotune {observe|status|connect|run|recover} [--help]"
+		text = msg(zh, "Usage", "用法") + "  ocserv-tuner {version|status|diagnose|plan|apply|confirm|transaction|rollback|restore|recover|snapshot|history|drift|update|uninstall} [--json] [--lang en|zh-CN]\n  diagnose [--quick | --watch 10m] [--check dtls] [--module host|ocserv|transport|queue] [--fail-on high]\n  plan|apply [--mode auto|balanced|throughput|latency|stability] [--recommended] [--module ocserv|transport|queue|resource] [--set key=value]\n  --config FILE --service UNIT --replay FILE --format text|json|markdown --redact\n  --tuner-config FILE --quiet --verbose --debug --non-interactive --no-color"
 		data = text
 	case command == "version":
 		data = map[string]string{"go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH}

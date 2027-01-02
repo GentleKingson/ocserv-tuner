@@ -40,6 +40,9 @@ func cost(s system.Snapshot, u Intent, d Decision) (Cost, error) {
 		count = u.Clients
 	case "packets":
 		size = metric(s, "negotiated_mtu")
+		if size == 0 {
+			size = 1500
+		}
 		count = u.Clients
 	case "bytes":
 		count = u.Clients

@@ -129,9 +129,6 @@ func (s *Store) step(ctx context.Context, id ID, op tuning.Operation, persistent
 	if e = ctx.Err(); e != nil {
 		return e
 	}
-	if phase == Trial && op.Key == "qdisc" && intent.Set["qdisc"] == "fq-auto" {
-		en.fqTrial = &intent
-	}
 	if e = s.Runtime.Execute(ctx, en, phase); e != nil {
 		return e
 	}

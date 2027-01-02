@@ -41,11 +41,7 @@ func Share(r Result) Result {
 }
 
 var advice = map[string][2]string{
-	"CLI-001": {"Traffic bypasses the VPN. Verify source and route.", "流量绕过 VPN。核对源地址和路由。"},
-	"NET-001": {"Large packets fail. Repeat path MTU tests.", "大包传输失败。复测路径 MTU。"},
-	"DNS-001": {"DNS fails. Compare IP and domain access.", "DNS 异常。对比 IP 与域名访问。"},
-	"QDS-001": {"Loaded latency rises. Check the egress queue.", "满载延迟上升。检查出口队列。"},
-	"OCS-001": {"DTLS unavailable. Check UDP and client policy.", "DTLS 未使用。检查 UDP 和客户端策略。"},
+	"OCS-001": {"DTLS unavailable. Check UDP settings and firewall.", "DTLS 未使用。检查 UDP 配置和防火墙。"},
 	"CFG-001": {"Several config paths. Check the running process.", "存在多个配置路径。核对运行进程。"},
 	"CFG-002": {"MTU discovery requires DPD. Check both settings.", "MTU 探测依赖 DPD。请核对两项配置。"},
 	"VPS-001": {"CPU steal is high. Repeat in another window.", "CPU Steal 偏高。换时段复测。"},
@@ -124,7 +120,7 @@ func Render(w io.Writer, e Envelope, format string, redact bool) error {
 		for _, iface := range s.Interfaces {
 			line(iface.Name, "MTU", iface.MTU, iface.Qdisc)
 		}
-		for _, dim := range []string{"host", "queue", "transport", "ocserv", "client", "path", "business"} {
+		for _, dim := range []string{"host", "queue", "transport", "ocserv"} {
 			if grade, ok := r.Grades[dim]; ok {
 				line(dim, grade)
 			}
@@ -145,7 +141,7 @@ func Render(w io.Writer, e Envelope, format string, redact bool) error {
 	}
 	if len(r.Missing) > 0 {
 		line(tr("Missing observations", "缺少观测"), strings.Join(r.Missing, ", "))
-		line(tr("Check tools and permissions. Verify paths from the client.", "核对工具和权限。路径需客户端验证。"))
+		line(tr("Check tools and permissions.", "核对系统工具和权限。"))
 	}
 	_, err := io.WriteString(w, strings.TrimSpace(b.String())+"\n")
 	return err

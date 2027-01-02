@@ -1,5 +1,0 @@
-Portions of identity.sh, vpn.sh, tunnel.sh, guest.sh and package checks derived from
-GentleKingson/ocserv-pkg at e06db6ae3c0139dd77bbfcc922f2cf20df3e9b24.
-https://github.com/GentleKingson/ocserv-pkg/tree/e06db6ae3c0139dd77bbfcc922f2cf20df3e9b24/tests/acceptance
-Apache License 2.0, reproduced in LICENSE.ocserv-pkg.
-Modified for native network namespaces, systemd-nspawn and tuner lifecycle tests.

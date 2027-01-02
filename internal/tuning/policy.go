@@ -1,11 +1,9 @@
 package tuning
 
 import (
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
@@ -19,9 +17,9 @@ func SelectMode(m Mode, fs []diagnose.Finding) Mode {
 		for _, r := range []struct {
 			id string
 			m  Mode
-		}{{"NAT-001", Stability}, {"DROP-001", Stability}, {"QDS-001", Latency}, {"TCP-001", Throughput}, {"OUT-001", Throughput}, {"UDP-001", Throughput}} {
+		}{{"CFG-002", Stability}, {"CT-001", Stability}, {"NIC-001", Latency}, {"TCP-001", Throughput}, {"UDP-001", Throughput}} {
 			for _, f := range fs {
-				if f.ID == r.id && (f.Confidence == "confirmed" || f.ID == "QDS-001" && f.Confidence == "high") {
+				if f.ID == r.id && (f.Confidence == "confirmed" || f.Confidence == "high") {
 					return r.m
 				}
 			}
@@ -37,28 +35,47 @@ func metric(s system.Snapshot, k string) uint64 {
 	return 0
 }
 
+func delta(s system.Snapshot, k string) uint64 {
+	if d := s.Deltas[k]; d.Status == "valid" {
+		return d.Value
+	}
+	return 0
+}
+
 func decimal(n uint64) string { return strconv.FormatUint(n, 10) }
 
-func candidate(s system.Snapshot, u Intent, sp Spec, old string) (string, string) {
+func hasFinding(fs []diagnose.Finding, id string) bool {
+	for _, f := range fs {
+		if f.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func candidate(s system.Snapshot, fs []diagnose.Finding, inst system.Instance, u Intent, sp Spec, old string, tunnel bool) (string, string) {
 	st := strategies[u.Mode]
 	g := func(k string) uint64 { return metric(s, k) }
 	short := strings.TrimPrefix(strings.TrimPrefix(sp.Key, "net.ipv4."), "net.core.")
 	switch sp.Type {
 	case "seconds":
-		if n := g("nat_idle_seconds"); n >= 2 && g("nat_reproduced") > 0 && g("sleep_excluded") > 0 && g("roaming_excluded") > 0 && g("keepalive_excluded") > 0 {
-			target := map[string]int{"dpd": st.dpd, "mobile-dpd": st.mobile, "switch-to-tcp-timeout": st.fallback}[sp.Key]
-			return decimal(min(uint64(target), n/2+n/5)), "NAT idle window"
+		target := map[string]int{"dpd": st.dpd, "mobile-dpd": st.mobile, "switch-to-tcp-timeout": st.fallback}[sp.Key]
+		if target > 0 {
+			return decimal(uint64(target)), string(u.Mode) + " server profile"
 		}
-	case "mtu", "bool":
-		if g("large_failures") >= 2 && g("small_success") > 0 && g("negotiated_mtu") > 0 && g("path_verified") > 0 {
-			if sp.Type == "bool" {
-				return "true", "PMTU probe"
-			}
-			return decimal(g("negotiated_mtu")), "verified inner MTU"
+	case "bool":
+		if sp.Key == "try-mtu-discovery" {
+			return "true", "server PMTU discovery"
 		}
 	case "packets":
-		if n, e := Packets(u.Download, int(g("negotiated_mtu")), u.Mode); e == nil && g("output_limited") > 0 {
-			return strconv.Itoa(n), "download × queue time / MTU"
+		if u.Download > 0 {
+			mtu := int(number(inst.Settings["mtu"]))
+			if mtu <= 0 {
+				mtu = 1400
+			}
+			if n, e := Packets(u.Download, mtu, u.Mode); e == nil {
+				return strconv.Itoa(n), "download × queue time / MTU"
+			}
 		}
 	case "vector":
 		b := u.Download
@@ -66,48 +83,77 @@ func candidate(s system.Snapshot, u Intent, sp Spec, old string) (string, string
 			b = u.Upload
 		}
 		p := strings.Fields(old)
-		if g("local_tcp") > 0 && g(short+"_limited") > 0 && len(p) == 3 {
-			if n, e := TCP(b, g("active_flows"), u.RTT, u.Mode); e == nil {
+		if b > 0 && u.RTT > 0 && len(p) == 3 {
+			flows := u.Clients
+			if f := g("active_flows"); f > 0 {
+				flows = f
+			}
+			if flows == 0 {
+				flows = 4
+			}
+			if n, e := TCP(b, flows, u.RTT, u.Mode); e == nil {
 				return strings.Join([]string{p[0], p[1], decimal(max(n, number(p[1])))}, " "), "per-flow BDP × coefficient"
-			}
-			var estimates []string
-			for _, flows := range []uint64{1, 4, 8} {
-				if n, e := TCP(b, flows, u.RTT, u.Mode); e == nil {
-					estimates = append(estimates, fmt.Sprintf("%d flows: %d B", flows, n))
-				}
-			}
-			if len(estimates) > 0 {
-				return "", strings.Join(estimates, ", ")
 			}
 		}
 	case "bytes":
-		req := g(short + "_request")
-		if req > number(old) && g(short+"_capped") > 0 {
-			if n, e := UDP(g(short+"_peak_bps"), u.Mode); e == nil {
-				return decimal(min(req, n)), "observed burst and socket request"
+		const maxSocketBuf = 16 << 20
+		if peak := max(u.Download, u.Upload); peak > 0 {
+			if n, e := UDP(peak, u.Mode); e == nil {
+				return decimal(min(maxSocketBuf, max(n, 262144))), "DTLS burst window"
+			}
+		}
+		if hasFinding(fs, "UDP-001") || delta(s, "Udp.RcvbufErrors") > 0 {
+			cur := number(old)
+			if cur > 0 && cur < maxSocketBuf {
+				return decimal(min(maxSocketBuf, max(cur*2, 4<<20))), "observed UDP socket drops"
 			}
 		}
 	case "cc":
-		if g("local_tcp") > 0 && g("bbr_supported") > 0 && g("bbr_benefit") > 0 {
-			return "bbr", "local TCP comparison"
+		if g("bbr_supported") > 0 {
+			return "bbr", "kernel supports BBR"
 		}
 	case "probe":
-		if g("local_tcp") > 0 && g("tcp_pmtu_failure") > 0 {
-			return "1", "TCP PMTU failure"
+		if old == "0" {
+			return "1", "enable TCP blackhole MTU probing"
 		}
 	case "queue":
-		if g("queue_recoverable") > 0 && g("egress_backlog") > 0 {
+		if !tunnel && g("queue_recoverable") > 0 {
 			if st.queue == "cake" {
-				if capacity := g("stable_egress_bps"); capacity > 0 && g("controlled_egress") > 0 {
-					return "cake " + decimal(capacity), "verified stable egress"
+				if rate := g("stable_egress_bps") &^ 7; rate > 0 && g("controlled_egress") > 0 {
+					return "cake " + decimal(rate), "verified stable egress"
 				}
 				return st.alternative, "unshaped fallback"
 			}
-			return st.queue, "egress queue delay"
+			return st.queue, string(u.Mode) + " queue policy"
 		}
 	case "count":
 		if g(sp.Key+".pressure") > 0 && g(sp.Key+".required") > 0 {
 			return decimal(g(sp.Key + ".required")), "observed resource pressure"
+		}
+		switch sp.Key {
+		case "net.netfilter.nf_conntrack_max":
+			const maxConntrack = 1048576
+			used, limit := g("nf_conntrack_count"), g("nf_conntrack_max")
+			if limit == 0 {
+				limit = number(old)
+			}
+			if limit > 0 && limit < maxConntrack && (hasFinding(fs, "CT-001") || float64(used)/float64(limit) >= 0.75) {
+				return decimal(min(maxConntrack, max(limit*2, 262144))), "conntrack table utilization"
+			}
+		case "net.core.netdev_max_backlog":
+			const maxBacklog = 16384
+			cur := number(old)
+			if cur < maxBacklog && (hasFinding(fs, "NIC-001") || delta(s, "softnet.dropped") > 0) {
+				return decimal(min(maxBacklog, max(cur*2, 4096))), "observed softnet receive drops"
+			}
+		case "LimitNOFILE":
+			const maxNoFile = 1048576
+			if u.Clients > 0 {
+				if u.Clients >= (maxNoFile-1024)/4 {
+					return decimal(maxNoFile), "client file descriptor budget"
+				}
+				return decimal(max(4096, u.Clients*4+1024)), "client file descriptor budget"
+			}
 		}
 	}
 	return "", "insufficient evidence"
@@ -123,8 +169,7 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 		if (sp.Key == "no-udp") != (u.VPNUser != "") {
 			continue
 		}
-		path := sp.Rule == "NAT-001" || sp.Rule == "NET-001" && sp.Kind == "ocserv"
-		if u.Module != "" && u.Module != sp.Module && !(u.Module == "path" && path) {
+		if u.Module != "" && u.Module != sp.Module {
 			continue
 		}
 		instances := []system.Instance{{}}
@@ -162,7 +207,7 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 				}
 			}
 			d := Decision{Key: sp.Key, Scope: scope, Before: old, Target: old, Rule: sp.Rule, Activation: sp.Activation, Risk: sp.Risk, Recovery: "compare and restore", State: "skip"}
-			d.Candidate, d.Reason = candidate(s, u, sp, old)
+			d.Candidate, d.Reason = candidate(s, fs, i, u, sp, old, scope.Identity != "")
 			v, explicit := u.Set[sp.Key]
 			d.Explicit = explicit
 			if explicit {
@@ -174,14 +219,9 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 					} else if scope.Identity != "" && strings.HasPrefix(v, "cake ") {
 						rate := number(strings.TrimPrefix(v, "cake "))
 						d.Reason = "aggregate TUN shaping, all flows share one rate"
-						if u.AdaptiveFloor != 0 {
-							d.Reason = fmt.Sprintf("adaptive CAKE %d..%d bit/s, %s outer TCP", u.AdaptiveFloor, rate, u.Service)
-						}
 						if old != "fq_codel" || u.Module != "queue" || !u.Dedicated || u.QueuePeak == 0 || rate%8 != 0 || rate > u.fqCapacity() {
 							d.State, d.Reason = "blocked", "requires default TUN, dedicated egress and byte-aligned CAKE rate within capacity"
 						}
-					} else if v == "fq-auto" {
-						d.Candidate, d.Reason = fqAuto(u, scope, old)
 					} else if scope.Identity != "" || strings.HasPrefix(v, "fq maxrate ") {
 						d.Reason = "manual tunnel control"
 						if scope.Identity == "" || u.Module != "queue" || !u.Dedicated || u.QueuePeak == 0 || v != "fq" && (!strings.HasPrefix(v, "fq maxrate ") || number(strings.TrimPrefix(v, "fq maxrate ")) > u.fqCapacity()) {
@@ -192,20 +232,19 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 				}
 			}
 			switch {
-			case slices.Contains(u.Exclude, sp.Key) || slices.Contains(u.Exclude, sp.Module) || path && slices.Contains(u.Exclude, "path"):
+			case slices.Contains(u.Exclude, sp.Key) || slices.Contains(u.Exclude, sp.Module):
 				d.Reason = "excluded"
 			case sp.Key == "try-mtu-discovery" && d.Candidate != "false" && number(i.Settings["dpd"]) == 0:
 				d.State = "blocked"
 				d.Reason = "requires DPD"
 			case sp.Kind == "ocserv" || sp.Kind == "systemd":
-				if !i.Active || i.Service == "" || len(i.Candidates) > 1 || explicit && len(instances) > 1 {
+				if !i.Active || i.Service == "" || len(i.Candidates) > 1 || (explicit || u.ApplyRecommended) && len(instances) > 1 {
 					d.State = "blocked"
 					d.Reason = "inactive or ambiguous service"
 				}
 			}
 			if d.State == "skip" && d.Reason != "excluded" {
 				switch {
-				case v == "fq-auto" && d.Candidate == "":
 				case old == "":
 					d.State = "unsupported"
 					d.Reason = "current value unknown"
@@ -225,9 +264,6 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 				case sp.Kind == "qdisc" && (scope.Device == "" || metric(s, "queue_recoverable") == 0 || strings.HasPrefix(d.Candidate, "cake ") && (metric(s, "controlled_egress") == 0 || metric(s, "stable_egress_bps") == 0 || number(strings.TrimPrefix(d.Candidate, "cake ")) > metric(s, "stable_egress_bps"))):
 					d.State = "blocked"
 					d.Reason = "unverified queue or egress"
-				case sp.Key == "mtu" && (metric(s, "path_verified") == 0 || number(d.Candidate) != metric(s, "negotiated_mtu")):
-					d.State = "blocked"
-					d.Reason = "unverified path MTU"
 				case sp.Type == "cc" && d.Candidate == "bbr" && metric(s, "bbr_supported") == 0:
 					d.State = "unsupported"
 					d.Reason = "BBR unavailable"
@@ -236,7 +272,6 @@ func Propose(s system.Snapshot, fs []diagnose.Finding, u Intent) ([]Decision, er
 					d.Target = d.Candidate
 				default:
 					d.State = "recommend"
-					d.Reason += "; uncalibrated"
 					for _, f := range fs {
 						if f.ID == sp.Rule && (f.Confidence == "confirmed" || f.Confidence == "high" && sp.Risk == "low") && (i.Service == "" || i.Service == f.Scope) {
 							d.Reason += "; " + f.Confidence
@@ -269,103 +304,4 @@ func (u Intent) fqCapacity() uint64 {
 		return u.Download
 	}
 	return u.Egress
-}
-
-func (b FQBaseline) Expires() time.Time { return b.Collected.Add(5 * time.Minute) }
-
-func (b FQBaseline) Congested() bool {
-	return b.LoadedMS >= max(15, .25*float64(b.RTT)/float64(time.Millisecond)) || b.Pressure && (b.Retrans >= .01 || b.Overflow >= .005)
-}
-
-func (b FQBaseline) PersistentPressure() bool {
-	return b.Congested() && b.CongestedRounds >= 2 && b.CongestedRounds > b.Rounds/2
-}
-
-func fqAuto(u Intent, scope ScopeKey, old string) (string, string) {
-	b := u.Baseline
-	if b.Reason != "" {
-		return "", b.Reason
-	}
-	if !u.Dedicated || u.QueuePeak == 0 || scope.Device != u.Device || scope.Identity == "" || !strings.HasPrefix(scope.Identity, scope.Host+"/"+scope.Namespace+"/") {
-		return "", "requires a verified dedicated TUN and queue budget"
-	}
-	if b.Identity == "" || b.Identity != scope.Identity {
-		return "", "missing or mismatched tunnel baseline"
-	}
-	if now := time.Now(); now.Before(b.Collected) || !now.Before(b.Expires()) {
-		return "", "expired or future baseline"
-	}
-	if b.Flows != u.ActiveFlows || b.Flows == 0 {
-		return "", "missing or mismatched active flows"
-	}
-	if u.RTT != 0 && u.RTT != b.RTT {
-		return "", "conflicting RTT"
-	}
-	capacity := u.fqCapacity()
-	bdp, e := BDP(capacity, b.Flows, b.RTT)
-	if e != nil || b.BPS <= 0 {
-		return "", "missing capacity, RTT or measured download goodput"
-	}
-	info := fmt.Sprintf("idle RTT %s, %d bit/s, %d flows, BDP %d B/flow, load +%.1f ms, congestion %d/%d", b.RTT, capacity, b.Flows, bdp, b.LoadedMS, b.CongestedRounds, b.Rounds)
-	if b.CPU >= 90 {
-		return "", info + ", CPU saturated"
-	}
-	if strings.HasPrefix(old, "fq maxrate ") {
-		return "", info + ", preserve existing rate policy"
-	}
-	queued := b.PersistentPressure()
-	underused := b.RTT >= 50*time.Millisecond && bdp >= 64<<10 && b.BPS < .85*float64(capacity)
-	unfair := b.Flows > 1 && b.Fairness > 0 && b.Fairness < .85
-	if !queued && !underused && !unfair {
-		return "", info + ", no sustained queue pressure or high-BDP deficit"
-	}
-	// Bursts can overflow the outer queue without a client UDP overflow.
-	// Leave room for DTLS framing, using declared capacity, not goodput.
-	bursts := b.RTT >= 100*time.Millisecond && bdp >= 64<<10 && b.RetransRounds >= 2 && b.RetransRounds > b.Rounds/2 && b.BPS >= .5*float64(capacity)
-	percent := uint64(99)
-	switch {
-	case bursts:
-		info += fmt.Sprintf(", sustained retransmissions %d/%d", b.RetransRounds, b.Rounds)
-		percent = 94
-	case !queued || u.Mode == Throughput || b.BPS < .75*float64(capacity):
-		return "fq", info + ", unshaped pacing"
-	case u.Mode == Latency:
-		percent = 96
-	case u.Mode == Stability:
-		percent = 97
-		if !b.Pressure {
-			return "fq", info + ", no correlated drops"
-		}
-	case u.Mode == Balanced:
-		if b.LoadedMS >= 30 || b.Overflow >= .01 {
-			percent = 98
-		}
-	}
-	n, e := FQRate(capacity/100*percent+capacity%100*percent/100, b.Flows)
-	if e != nil {
-		return "", info + ", missing capacity or unsupported rate"
-	}
-	if float64(n)*float64(b.Flows) < .95*b.BPS {
-		return "fq", info + ", rate below goodput floor"
-	}
-	return "fq maxrate " + decimal(n), info + ", " + decimal(percent) + "% per-flow trial"
-}
-
-// Forwarded TCP can arrive in bursts above the pacing rate. Allow up to
-// four per-flow BDPs without increasing fq's aggregate packet limit.
-func (u Intent) flowLimit(op Operation) uint64 {
-	b := u.Baseline
-	if op.Before != "fq_codel" || !strings.HasPrefix(op.Target, "fq maxrate ") || b.MTU == 0 {
-		return 0
-	}
-	packets, err := ceil([]uint64{u.fqCapacity(), uint64(b.RTT), 4}, []uint64{b.Flows, 8e9, b.MTU})
-	if err != nil {
-		return 0
-	}
-	return min(1024, max(100, packets))
-}
-
-func (u Intent) MatchesFQTrial(op Operation) bool {
-	target, _ := fqAuto(u, op.Scope, op.Before)
-	return target != "" && target == op.Target && op.FlowLimit == u.flowLimit(op)
 }

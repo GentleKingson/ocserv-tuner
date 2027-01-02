@@ -43,21 +43,6 @@ func (fs *findings) add(id, scope, severity, confidence string, evidence ...stri
 
 func Evaluate(s system.Snapshot) []Finding {
 	fs := findings{}
-	for _, p := range s.Paths {
-		m := observations(p.Metrics)
-		if m.positive("bypass") {
-			fs.add("CLI-001", p.Name, "high", "high", "bypass")
-		}
-		if m.positive("large_failures") && m["large_failures"].Value >= 2 && m.positive("small_success") {
-			fs.add("NET-001", p.Name, "high", "medium", "large_failures", "small_success")
-		}
-		if m.positive("dns_failures") && m.positive("ip_success") {
-			fs.add("DNS-001", p.Name, "medium", "high", "dns_failures", "ip_success")
-		}
-		if m.positive("loaded_delta_ms") && m["loaded_delta_ms"].Value > 30 && m.positive("queue_backlog_samples") && m["queue_backlog_samples"].Value >= 2 && m.positive("rate_recovery") {
-			fs.add("QDS-001", p.Name, "high", "high", fmt.Sprintf("delta=%dms", m["loaded_delta_ms"].Value), "queue_backlog_samples", "rate_recovery")
-		}
-	}
 	workers := map[string]bool{}
 	for _, i := range s.Instances {
 		scope := i.Service

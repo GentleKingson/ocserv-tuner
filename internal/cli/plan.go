@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/GentleKingson/ocserv-tuner/internal/benchmark"
 	"github.com/GentleKingson/ocserv-tuner/internal/diagnose"
 	"github.com/GentleKingson/ocserv-tuner/internal/network"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
@@ -22,18 +20,16 @@ import (
 
 type planFlags struct {
 	vpnUser                                           string
-	baseline, reports                                 string
 	mode, policy, bandwidth, download, upload, memory string
 	clients                                           uint64
 	rtt                                               time.Duration
 	set                                               map[string]string
 	exclude                                           []string
-	dry                                               bool
+	dry, recommended                                  bool
 }
 
 func (p *planFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&p.vpnUser, "vpn-user", "", "existing per-user ocserv configuration")
-	fs.StringVar(&p.baseline, "baseline", "", "paired server report ID")
 	fs.StringVar(&p.mode, "mode", "", "strategy")
 	fs.StringVar(&p.policy, "policy", "", "JSON intent")
 	fs.StringVar(&p.bandwidth, "bandwidth", "", "both directions")
@@ -43,6 +39,7 @@ func (p *planFlags) bind(fs *flag.FlagSet) {
 	fs.Uint64Var(&p.clients, "clients", 0, "budgeted clients")
 	fs.DurationVar(&p.rtt, "rtt", 0, "RTT")
 	fs.BoolVar(&p.dry, "dry-run", false, "preview")
+	fs.BoolVar(&p.recommended, "recommended", false, "apply budget-safe server recommendations")
 	fs.Func("exclude", "keys", func(s string) error { p.exclude = append(p.exclude, strings.Split(s, ",")...); return nil })
 	p.set = map[string]string{}
 	fs.Func("set", "key=value", func(s string) error {
@@ -119,6 +116,9 @@ func (p planFlags) intent(module string) (tuning.Intent, error) {
 		}
 		u.MemoryBudget = n
 	}
+	if p.recommended {
+		u.ApplyRecommended = true
+	}
 	if u.Set == nil {
 		u.Set = map[string]string{}
 	}
@@ -139,7 +139,6 @@ func Preview(ctx context.Context, args []string) (tuning.Plan, error) {
 	var o CollectOptions
 	p.bind(fs)
 	fs.DurationVar(&o.Watch, "watch", 0, "sampling window")
-	fs.StringVar(&p.reports, "reports", filepath.Join(transaction.DefaultRoot, "reports"), "report root")
 	fs.StringVar(&o.Service, "service", "", "")
 	fs.StringVar(&o.Config, "config", "", "")
 	fs.StringVar(&o.Module, "module", "", "")
@@ -159,9 +158,10 @@ func (p planFlags) preview(ctx context.Context, o CollectOptions) (tuning.Plan, 
 	if e != nil {
 		return tuning.Plan{}, e
 	}
-	return p.build(ctx, o, u, nil)
+	return p.build(ctx, o, u)
 }
-func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent, paired *benchmark.Summary) (tuning.Plan, error) {
+
+func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent) (tuning.Plan, error) {
 	if o.Watch < 0 || o.Watch > 0 && (o.Quick || o.Replay != "") {
 		return tuning.Plan{}, errArgs
 	}
@@ -171,16 +171,6 @@ func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent,
 		return tuning.Plan{}, e
 	}
 	s := env.Data.(report.Result).Snapshot
-	if u.AdaptiveFloor != 0 {
-		if o.Replay != "" || !system.Unit(o.Service) || len(s.Instances) != 1 || !s.Instances[0].Active || s.Instances[0].Service != o.Service {
-			return tuning.Plan{}, fmt.Errorf("adaptive CAKE requires one active --service")
-		}
-		u.Service = o.Service
-		u.Port = s.Instances[0].Settings["tcp-port"]
-		if _, err := sampleOuter(ctx, u); err != nil {
-			return tuning.Plan{}, err
-		}
-	}
 	if u.VPNUser != "" {
 		if o.Replay != "" || len(s.Instances) != 1 {
 			return tuning.Plan{}, fmt.Errorf("select one live ocserv service for no-udp")
@@ -198,29 +188,11 @@ func (p planFlags) build(ctx context.Context, o CollectOptions, u tuning.Intent,
 	}
 	if o.Replay == "" {
 		q, err := liveInputs(ctx, &s, u)
-		if u.AdaptiveFloor != 0 && err == nil && !q.Tunnel {
-			return tuning.Plan{}, fmt.Errorf("adaptive CAKE requires a dedicated TUN")
-		}
 		if err != nil && u.Set["qdisc"] != "" {
-			if u.Set["qdisc"] != "fq-auto" {
-				return tuning.Plan{}, err
-			}
-			u.Baseline.Reason = err.Error()
+			return tuning.Plan{}, err
 		}
 		if q.Tunnel {
 			u.TunnelIdentity = q.Identity
-			if u.Set["qdisc"] == "fq-auto" {
-				if paired == nil && p.baseline != "" {
-					summary, err := readBaseline(p.reports, p.baseline)
-					if err != nil {
-						return tuning.Plan{}, err
-					}
-					paired = &summary
-				}
-				if paired != nil {
-					u.Baseline = downloadEvidence(ctx, system.Exec, *paired, q, u.ActiveFlows)
-				}
-			}
 		}
 		s.Parameters = map[string]system.Measurement[string]{}
 		for _, sp := range tuning.Specs() {

@@ -6,13 +6,10 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
-	"github.com/GentleKingson/ocserv-tuner/internal/report"
-	"github.com/GentleKingson/ocserv-tuner/internal/system"
-	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
-	units "github.com/GentleKingson/ocserv-tuner/packaging/systemd"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,6 +17,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/GentleKingson/ocserv-tuner/internal/report"
+	"github.com/GentleKingson/ocserv-tuner/internal/system"
+	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
+	units "github.com/GentleKingson/ocserv-tuner/packaging/systemd"
 )
 
 const Binary = "/usr/local/sbin/ocserv-tuner"
@@ -27,6 +29,49 @@ const repo = "GentleKingson/ocserv-tuner"
 
 var TrustedKey string
 var versionRE = regexp.MustCompile("^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$")
+
+func Maintenance(fn func() error) error {
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("root required")
+	}
+	store, e := transaction.Open(transaction.DefaultRoot)
+	if e != nil {
+		return e
+	}
+	return store.Maintenance(fn)
+}
+
+func ctl(ctx context.Context, args ...string) error {
+	_, e := system.Exec(ctx, "systemctl", args...)
+	return e
+}
+
+func checksum(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
+func save(path string, data []byte, mode os.FileMode) error {
+	f, e := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if e != nil {
+		return e
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, e = f.Write(data); e != nil {
+		f.Close()
+		return e
+	}
+	if e = f.Chmod(mode); e != nil {
+		f.Close()
+		return e
+	}
+	if e = f.Sync(); e != nil {
+		f.Close()
+		return e
+	}
+	if e = f.Close(); e != nil {
+		return e
+	}
+	return os.Rename(tmp, path)
+}
 
 func VerifyUpdate(pub ed25519.PublicKey, sums, sig []byte, asset string, r io.Reader) error {
 	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, sums, sig) {
@@ -133,7 +178,7 @@ func Update(ctx context.Context, tag string, check bool) (string, error) {
 	if !versionRE.MatchString(tag) {
 		return "", fmt.Errorf("invalid version")
 	}
-	name, e := AssetName(tag, "server", runtime.GOOS, runtime.GOARCH)
+	name, e := AssetName(tag, runtime.GOOS, runtime.GOARCH)
 	if e != nil {
 		return "", e
 	}
@@ -170,7 +215,7 @@ func Update(ctx context.Context, tag string, check bool) (string, error) {
 		if e != nil {
 			return e
 		}
-		if e = save(Binary+".previous", old.Data); e != nil {
+		if e = save(Binary+".previous", old.Data, 0755); e != nil {
 			return e
 		}
 		return transaction.Replace(Binary, old, next)

@@ -55,17 +55,23 @@ func TestLayerEvidence(t *testing.T) {
 	if len(Evaluate(system.Snapshot{})) != 0 {
 		t.Fatal("missing evidence")
 	}
-	s := system.Snapshot{Instances: []system.Instance{{Active: true, Settings: map[string]string{"udp-port": "0"}}}, Deltas: metrics{"cpu.total": value(200), "cpu.steal": value(50), "Tcp.RetransSegs": value(10), "Tcp.OutSegs": value(100)}, Paths: []system.Path{{Name: "B", Metrics: metrics{"bypass": value(1), "large_failures": value(3), "small_success": value(4), "dns_failures": value(2), "ip_success": value(3), "loaded_delta_ms": value(90), "queue_backlog_samples": value(3), "rate_recovery": value(1)}}}}
-	for _, id := range []string{"CLI-001", "NET-001", "VPS-001", "QDS-001", "TCP-001", "OCS-001", "DNS-001"} {
+	s := system.Snapshot{
+		Instances: []system.Instance{{Active: true, Settings: map[string]string{"udp-port": "0", "dpd": "0", "try-mtu-discovery": "true"}}},
+		NetworkSample: system.NetworkSample{
+			Gauges: metrics{"nf_conntrack_count": value(950), "nf_conntrack_max": value(1000)},
+		},
+		Deltas: metrics{
+			"cpu.total":       value(200),
+			"cpu.steal":       value(50),
+			"Tcp.RetransSegs": value(10),
+			"Tcp.OutSegs":     value(100),
+			"softnet.dropped": value(3),
+		},
+	}
+	for _, id := range []string{"OCS-001", "CFG-002", "VPS-001", "TCP-001", "NIC-001", "CT-001"} {
 		if !has(s, id, "") {
 			t.Error(id)
 		}
-	}
-	for k := range s.Paths[0].Metrics {
-		s.Paths[0].Metrics[k] = value(0)
-	}
-	if has(s, "QDS-001", "") || has(s, "NET-001", "") || has(s, "DNS-001", "") {
-		t.Fatal("false positive")
 	}
 }
 

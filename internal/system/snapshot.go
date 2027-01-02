@@ -2,6 +2,7 @@
 package system
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -86,17 +87,6 @@ type Connection struct {
 	RSS      Measurement[uint64] `json:"rss_kib"`
 }
 
-type Path struct {
-	Device      string `json:"device,omitempty"`
-	Index       int    `json:"index,omitempty"`
-	Source      string `json:"source,omitempty"`
-	Destination string `json:"destination,omitempty"`
-	Outer       string `json:"outer,omitempty"`
-
-	Name    string                         `json:"name"`
-	Metrics map[string]Measurement[uint64] `json:"metrics"`
-}
-
 type Snapshot struct {
 	Parameters map[string]Measurement[string] `json:"parameters,omitempty"`
 	Schema     int                            `json:"schema_version"`
@@ -106,6 +96,6 @@ type Snapshot struct {
 	Host       HostInfo                       `json:"host"`
 	NetworkSample
 	Instances []Instance                     `json:"instances"`
-	Paths     []Path                         `json:"paths"`
+	Paths     json.RawMessage                `json:"paths,omitempty"` // legacy replay compatibility
 	Deltas    map[string]Measurement[uint64] `json:"deltas"`
 }
