@@ -2,8 +2,10 @@ package system
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,7 +73,21 @@ func Disarm(ctx context.Context, id string, g uint64) error {
 	if e != nil {
 		return e
 	}
-	_, e = Exec(ctx, "systemctl", "stop", name+".timer")
+	unit := name + ".timer"
+	_, e = Exec(ctx, "systemctl", "stop", unit)
+	var exit *exec.ExitError
+	if !errors.As(e, &exit) || exit.ExitCode() != 5 {
+		return e
+	}
+	// A fired transient timer may already have been collected by systemd.
+	raw, err := Exec(ctx, "systemctl", "show", "-p", "LoadState", "-p", "ActiveState", unit)
+	if err != nil {
+		return errors.Join(e, err)
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 2 && slices.Contains(fields, "LoadState=not-found") && slices.Contains(fields, "ActiveState=inactive") {
+		return nil
+	}
 	return e
 }
 

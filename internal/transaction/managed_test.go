@@ -107,6 +107,41 @@ func TestManagedUncertainTimer(t *testing.T) {
 	}
 }
 
+func TestManagedUncertainCommit(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	path := filepath.Join(s.Root, "value")
+	fixtureFile(t, path, "90")
+	s.Runtime = fakeRuntime(path)
+	p, o := managedPlan()
+	id, err := s.Apply(ctx, p, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.syncStateDir = func(dir string) error {
+		r, err := s.Status(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.State == Committed {
+			return syscall.EIO
+		}
+		return syncDir(dir)
+	}
+	err = s.ConfirmRequest(ctx, id, requestID)
+	if !errors.Is(err, ErrUncertain) || !errors.Is(err, syscall.EIO) || errors.Is(err, ErrReverted) || errors.Is(err, ErrPartial) {
+		t.Fatal(err)
+	}
+	s.syncStateDir = syncDir
+	if err := s.Recover(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	checkReceipt(t, s, id, Committed)
+	if b, err := os.ReadFile(path); err != nil || string(b) != "30" {
+		t.Fatal(string(b), err)
+	}
+}
+
 func TestManagedTerminalCrash(t *testing.T) {
 	ctx := t.Context()
 	if root := os.Getenv("TUNER_TERMINAL_CRASH"); root != "" {

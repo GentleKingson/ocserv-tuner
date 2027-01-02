@@ -193,7 +193,7 @@ func managedResult(s *transaction.Store, cmd string, id transaction.ID, request 
 	if cmd == "apply" && r.State == transaction.AwaitingConfirm {
 		env.Status = "pending"
 	}
-	if cmd != "transaction" && r.State == transaction.RecoveryRequired {
+	if cmd != "transaction" && r.State == transaction.RecoveryRequired && !errors.Is(cause, transaction.ErrLockBusy) {
 		cause = errors.Join(transaction.ErrPartial, cause)
 	}
 	return env, cause
@@ -359,7 +359,7 @@ func (t txFlags) dispatch(ctx context.Context, cmd string, args []string, s *tra
 		}
 		status, readErr := s.Status(id)
 		env.Data = status
-		if status.State == transaction.RecoveryRequired {
+		if status.State == transaction.RecoveryRequired && !errors.Is(e, transaction.ErrLockBusy) {
 			e = errors.Join(transaction.ErrPartial, e)
 		}
 		return env, errors.Join(e, readErr)

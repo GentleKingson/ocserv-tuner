@@ -13,6 +13,9 @@ import (
 
 var ErrBusy = errors.New("active transaction")
 
+// State checks also return ErrBusy. Only a failed flock proves contention.
+var ErrLockBusy = fmt.Errorf("%w: lock held", ErrBusy)
+
 func withLock(path string, nonblock bool, fn func() error) error {
 	f, e := acquireLock(path, nonblock)
 	if e != nil {
@@ -34,7 +37,7 @@ func acquireLock(path string, nonblock bool) (*os.File, error) {
 	if e = syscall.Flock(int(f.Fd()), flags); e != nil {
 		f.Close()
 		if errors.Is(e, syscall.EWOULDBLOCK) {
-			return nil, ErrBusy
+			return nil, ErrLockBusy
 		}
 		return nil, e
 	}

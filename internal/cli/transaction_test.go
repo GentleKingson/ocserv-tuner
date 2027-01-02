@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/GentleKingson/ocserv-tuner/internal/ocserv"
 	"github.com/GentleKingson/ocserv-tuner/internal/report"
 	"github.com/GentleKingson/ocserv-tuner/internal/system"
 	"github.com/GentleKingson/ocserv-tuner/internal/transaction"
@@ -53,6 +55,129 @@ func TestManagedCLI(t *testing.T) {
 	}
 	if code := transactionCode(Transaction(t.Context(), query, s)); code != Integrity {
 		t.Fatal(code)
+	}
+}
+
+func TestManagedAbortResult(t *testing.T) {
+	const request = "35af2695-7125-4506-87c9-353b94a22f06"
+	ctx := t.Context()
+	p := tuning.Plan{Schema: 1, Tool: report.Version, Rules: 1, BootID: transaction.BootID(),
+		Intent: tuning.Intent{Module: "ocserv", ApplyRecommended: true},
+		Operations: []tuning.Operation{{Kind: "ocserv", Key: "dpd", Before: "90", Target: "30", Activation: "reload", Risk: "medium",
+			Scope: tuning.ScopeKey{Service: "ocserv.service", Config: "/ocserv.conf"}, Control: &ocserv.Control{Config: "/ocserv.conf"}}}}
+	p.Digest = p.Hash()
+	o := transaction.Options{RequestID: request, ReloadVia: "occtl", ApprovalDigest: p.ApprovalDigest("occtl"),
+		Authorized: true, AlternateAccess: true, Timeout: 120 * time.Second}
+	armErr, stopErr := errors.New("arm failed"), errors.New("stop failed")
+	for fault, want := range map[string]int{"none": Reverted, "receipt": Integrity, "cleanup": Failure, "conflict": Partial} {
+		t.Run(fault, func(t *testing.T) {
+			s, err := transaction.Open(filepath.Join(t.TempDir(), "store"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var confirm []string
+			undos := 0
+			s.Runtime = &transaction.Runtime{
+				Arm: func(_ context.Context, _ string, gen uint64, _ time.Duration) error {
+					if gen == 4 {
+						return armErr
+					}
+					return nil
+				},
+				Disarm: func(_ context.Context, _ string, gen uint64) error {
+					if gen == 3 && fault == "cleanup" {
+						return stopErr
+					}
+					return nil
+				},
+				Check: func(context.Context, tuning.Plan) (transaction.Health, error) { return transaction.Health{}, nil },
+				Prepare: func(context.Context, tuning.Operation, bool) (transaction.Entry, error) {
+					return transaction.Entry{}, nil
+				},
+				Execute: func(_ context.Context, _ transaction.Entry, phase transaction.Phase) error {
+					if phase == transaction.Undo {
+						undos++
+						if code := transactionCode(Transaction(ctx, confirm, s)); code != Busy {
+							t.Fatal("competing confirm", code)
+						}
+						if fault == "conflict" {
+							return transaction.ErrDrift
+						}
+					}
+					return nil
+				},
+			}
+			id, err := s.Apply(ctx, p, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := s.Root + "-receipts"
+			if fault == "receipt" {
+				if err := os.WriteFile(dir, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			confirm = []string{"confirm", string(id), "--json", "--request-id", request}
+			env, err := Transaction(ctx, confirm, s)
+			if code := transactionCode(env, err); code != want || !errors.Is(err, armErr) || undos != 1 {
+				t.Errorf("got %d want %d, undos=%d: %v", code, want, undos, err)
+			}
+			state := env.Data.(transaction.RequestStatus).State
+			if fault == "conflict" {
+				if state != transaction.RecoveryRequired || !errors.Is(err, transaction.ErrDrift) {
+					t.Fatal(state, err)
+				}
+				checkConflict := func(want int) {
+					t.Helper()
+					for _, args := range [][]string{
+						confirm, {"recover", string(id), "--json", "--request-id", request},
+						{"confirm", string(id)}, {"recover", string(id)},
+					} {
+						env, err := Transaction(ctx, args, s)
+						if code := transactionCode(env, err); code != want || want == Busy && !errors.Is(err, transaction.ErrBusy) {
+							t.Errorf("%v: got %d want %d: %v", args, code, want, err)
+						}
+					}
+					env, err := Transaction(ctx, []string{"transaction", "status", "--json", "--request-id", request}, s)
+					if err != nil || env.Data.(transaction.RequestStatus).State != transaction.RecoveryRequired {
+						t.Fatal(env, err)
+					}
+				}
+				checkConflict(Partial)
+				// A local repair owns the executor but has not yet changed state.
+				lock, err := os.Open(filepath.Join(s.Root, "transactions", string(id), "executor.lock"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Close()
+				if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+				checkConflict(Busy)
+				if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+					t.Fatal(err)
+				}
+				checkConflict(Partial)
+				if undos != 3 {
+					t.Fatal("only unlocked local recovery may retry undo", undos)
+				}
+				return
+			}
+			if state != transaction.RolledBack || fault == "cleanup" && !errors.Is(err, stopErr) {
+				t.Fatal(state, err)
+			}
+			if fault == "receipt" {
+				if err := os.Remove(dir); err != nil {
+					t.Fatal(err)
+				}
+				if code := transactionCode(Transaction(ctx, []string{"recover", string(id)}, s)); code != OK || undos != 1 {
+					t.Fatal(code, undos)
+				}
+				if b, err := os.ReadFile(filepath.Join(dir, request+".json")); err != nil || !bytes.Contains(b, []byte(`"state":"ROLLED_BACK"`)) {
+					t.Fatal(string(b), err)
+				}
+			}
+		})
 	}
 }
 

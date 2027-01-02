@@ -73,7 +73,7 @@ func (s *Store) arm(ctx context.Context, id ID, next State, delay time.Duration)
 }
 
 func (s *Store) Extend(ctx context.Context, id ID, extra time.Duration) error {
-	err := s.exclusive(id, func() error {
+	return s.exclusive(id, func() error {
 		r, e := s.Status(id)
 		if e != nil {
 			return e
@@ -81,15 +81,19 @@ func (s *Store) Extend(ctx context.Context, id ID, extra time.Duration) error {
 		if r.RequestID != "" || r.State != AwaitingConfirm || extra <= 0 || extra > 24*time.Hour {
 			return ErrBusy
 		}
-		if r.Deadline <= monotonic() || r.Boot != boot() {
-			return ErrExpired
+		if s.Runtime == nil {
+			return ErrAuthorization
 		}
-		return s.arm(ctx, id, AwaitingConfirm, r.Deadline-monotonic()+extra)
+		if r.Deadline <= monotonic() || r.Boot != boot() {
+			e = ErrExpired
+		} else {
+			e = s.arm(ctx, id, AwaitingConfirm, r.Deadline-monotonic()+extra)
+		}
+		if errors.Is(e, ErrExpired) {
+			return errors.Join(e, s.rollbackLocked(context.WithoutCancel(ctx), r, 0, false))
+		}
+		return e
 	})
-	if errors.Is(err, ErrExpired) {
-		return errors.Join(err, s.recover(context.WithoutCancel(ctx), id, 0, "", false, false))
-	}
-	return err
 }
 
 func (s *Store) live(id ID, want State) error {
@@ -239,8 +243,8 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 	if e != nil || executor == nil {
 		return id, e
 	}
+	defer executor.Close()
 	e = func() error {
-		defer executor.Close()
 		if _, e := s.Transition(id, Event{To: Preparing}, -1); e != nil {
 			return e
 		}
@@ -284,20 +288,33 @@ func (s *Store) Apply(ctx context.Context, p tuning.Plan, o Options) (ID, error)
 		return s.arm(ctx, id, AwaitingConfirm, o.Timeout)
 	}()
 	if e != nil {
-		return id, s.abort(ctx, id, e)
+		return id, s.abortLocked(ctx, id, e)
 	}
 	if o.AutoConfirm {
-		e = s.Confirm(ctx, id)
+		e = s.confirmLocked(ctx, id, "")
 	}
 	return id, e
 }
 
-func (s *Store) abort(ctx context.Context, id ID, cause error) error {
+func (s *Store) abortLocked(ctx context.Context, id ID, cause error) error {
+	// A failed directory sync can still leave COMMITTED visible. Never
+	// undo a published commit or infer rollback from terminal cleanup.
 	r, readErr := s.Status(id)
-	if e := s.recover(context.WithoutCancel(ctx), id, 0, "", false, false); e != nil {
-		return errors.Join(ErrPartial, cause, e)
+	if readErr != nil || r.State == Committed || r.State == RolledBack {
+		return errors.Join(cause, readErr)
 	}
-	if readErr == nil && r.Generation == 0 {
+	if err := s.rollbackLocked(context.WithoutCancel(ctx), r, 0, false); err != nil {
+		if errors.Is(err, ErrBusy) || errors.Is(err, ErrPartial) {
+			return errors.Join(cause, err)
+		}
+		// Receipt and cleanup errors after ROLLED_BACK are not undo failures.
+		after, readErr := s.Status(id)
+		if readErr != nil || after.State != RolledBack {
+			return errors.Join(ErrPartial, cause, err, readErr)
+		}
+		return errors.Join(cause, err)
+	}
+	if r.Generation == 0 {
 		return cause
 	}
 	return errors.Join(ErrReverted, cause)
@@ -311,21 +328,25 @@ func (s *Store) ConfirmRequest(ctx context.Context, id ID, request string) error
 	if s.Runtime == nil {
 		return ErrAuthorization
 	}
-	started := false
-	e := s.exclusive(id, func() error {
-		r, e := s.Status(id)
-		if e != nil {
-			return e
+	return s.exclusive(id, func() error {
+		return s.confirmLocked(ctx, id, request)
+	})
+}
+
+func (s *Store) confirmLocked(ctx context.Context, id ID, request string) error {
+	r, e := s.Status(id)
+	if e != nil {
+		return e
+	}
+	if request != "" {
+		if err := r.authorize(request); err != nil {
+			return err
 		}
-		if request != "" {
-			if err := r.authorize(request); err != nil {
-				return err
-			}
-		}
-		if r.State != AwaitingConfirm || r.Temporary {
-			return ErrBusy
-		}
-		started = true
+	}
+	if r.State != AwaitingConfirm || r.Temporary {
+		return ErrBusy
+	}
+	e = func() error {
 		if e = s.arm(ctx, id, Committing, time.Minute); e != nil {
 			return e
 		}
@@ -361,18 +382,11 @@ func (s *Store) ConfirmRequest(ctx context.Context, id ID, request string) error
 		if e = s.health(ctx, id, p, false, false); e != nil {
 			return e
 		}
-		if _, e = s.Transition(id, Event{To: Committed}, -1); e != nil {
-			return e
-		}
-		started = false
-		return s.finish(ctx, id)
-	})
-	if e != nil && started {
-		r, readErr := s.Status(id)
-		if readErr != nil || r.State == Committed {
-			return errors.Join(e, readErr)
-		}
-		return s.abort(ctx, id, e)
+		_, e = s.Transition(id, Event{To: Committed}, -1)
+		return e
+	}()
+	if e != nil {
+		return s.abortLocked(ctx, id, e)
 	}
-	return e
+	return s.finish(ctx, id)
 }
